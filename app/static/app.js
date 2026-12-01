@@ -16,7 +16,7 @@ async function fetchState() {
 
 function switchTab(tab) {
   currentTab = tab;
-  ['board', 'providers', 'logs'].forEach(t => {
+  ['board', 'providers', 'logs', 'memory'].forEach(t => {
     document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
     const btn = document.getElementById(`tab-${t}`);
     if (t === tab) {
@@ -25,6 +25,9 @@ function switchTab(tab) {
       btn.className = 'px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white';
     }
   });
+  if (tab === 'memory') {
+    loadMemoryGraph();
+  }
   fetchState();
 }
 

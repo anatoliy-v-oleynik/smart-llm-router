@@ -52,6 +52,7 @@
         class="px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white">
         Лог переключений
       </button>
+      <button id="tab-memory" onclick="switchTab('memory')" class="tab-btn px-4 py-2 text-xs font-medium text-slate-400 hover:text-white border-b-2 border-transparent transition">Граф памяти</button>
     </div>
 
     <!-- Вкладка 1: Живой рейтинг -->
@@ -119,24 +120,6 @@
           <tbody id="models-tbody" class="divide-y divide-slate-800/70"></tbody>
         </table>
       </div>
-
-      <!-- Память Оркестранта (Граф задач и фактов) -->
-      <div class="card p-4 space-y-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-sm font-bold text-white flex items-center gap-2">
-            <span>🧠</span> Память Оркестранта (Граф задач и фактов)
-          </h2>
-          <div class="flex items-center gap-2">
-            <button onclick="loadMemoryGraph()" class="px-3 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition">
-              Обновить граф
-            </button>
-            <button onclick="completeActiveTask()" class="px-3 py-1.5 text-xs rounded bg-purple-600 hover:bg-purple-500 text-white transition">
-              Завершить текущую задачу
-            </button>
-          </div>
-        </div>
-        <div id="memory-graph-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-3"></div>
-      </div>
     </section>
 
     <!-- Вкладка 2: Провайдеры -->
@@ -168,6 +151,26 @@
           </thead>
           <tbody id="logs-tbody" class="divide-y divide-slate-800/70"></tbody>
         </table>
+      </div>
+    </section>
+
+    <section id="view-memory" class="hidden space-y-4">
+      <!-- Память Оркестранта (Граф задач и фактов) -->
+      <div class="card p-4 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-bold text-white flex items-center gap-2">
+            <span>🧠</span> Память Оркестранта (Граф задач и фактов)
+          </h2>
+          <div class="flex items-center gap-2">
+            <button onclick="loadMemoryGraph()" class="px-3 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition">
+              Обновить граф
+            </button>
+            <button onclick="completeActiveTask()" class="px-3 py-1.5 text-xs rounded bg-purple-600 hover:bg-purple-500 text-white transition">
+              Завершить текущую задачу
+            </button>
+          </div>
+        </div>
+        <div id="memory-graph-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-3"></div>
       </div>
     </section>
   </div>
