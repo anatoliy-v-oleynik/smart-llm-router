@@ -13,6 +13,8 @@ from pydantic import BaseModel
 from app.classifier import classify_request
 from app.config import ROUTER_API_KEY
 from app.database import clear_archived_models, get_db, init_db
+from app.memory_graph import complete_active_tasks, get_full_graph
+from app.orchestrator import plan_and_update_memory, tpm_tracker
 from app.router_engine import (
     compute_score,
     decay_penalties_loop,
@@ -85,6 +87,7 @@ class ModelPatch(BaseModel):
     is_fast: Optional[int] = None
     is_audio_in: Optional[int] = None
     is_audio_out: Optional[int] = None
+    is_orchestrator: Optional[int] = None
     iq_score: Optional[int] = None
     enabled: Optional[int] = None
     penalty: Optional[float] = None
@@ -97,6 +100,38 @@ class ModelPatch(BaseModel):
 class ManualModelCreate(BaseModel):
     provider_id: int
     model_id: str
+
+
+# --- Графовая память ---
+
+
+@app.get("/api/memory/graph")
+async def api_get_memory_graph():
+    return await get_full_graph(limit=100)
+
+
+@app.post("/api/memory/complete")
+async def api_complete_memory():
+    await complete_active_tasks()
+    return {"status": "ok"}
+
+
+@app.delete("/api/memory/node/{node_id}")
+async def api_delete_memory_node(node_id: int):
+    db = await get_db()
+    try:
+        await db.execute("DELETE FROM memory_nodes WHERE id = ?", (node_id,))
+        try:
+            await db.execute("DELETE FROM memory_fts WHERE id = ?", (node_id,))
+        except Exception:
+            try:
+                await db.execute("DELETE FROM memory_fts WHERE rowid = ?", (node_id,))
+            except Exception:
+                pass
+        await db.commit()
+    finally:
+        await db.close()
+    return {"status": "ok"}
 
 
 # --- Веб-интерфейс ---

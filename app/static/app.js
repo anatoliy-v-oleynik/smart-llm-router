@@ -65,6 +65,7 @@ function renderModels() {
   if (filter === 'fast') filtered = filtered.filter(m => m.is_fast);
   if (filter === 'audio_in') filtered = filtered.filter(m => m.is_audio_in);
   if (filter === 'audio_out') filtered = filtered.filter(m => m.is_audio_out);
+  if (filter === 'orchestrator') filtered = filtered.filter(m => m.is_orchestrator);
 
   if (!filtered.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="p-6 text-center text-slate-500">
@@ -144,6 +145,7 @@ function renderModels() {
             ${tagBtn('is_fast', 'Fast', m.is_fast)}
             ${tagBtn('is_audio_in', 'Audio In', m.is_audio_in, true)}
             ${tagBtn('is_audio_out', 'Audio Out', m.is_audio_out, true)}
+            <button onclick="patchModel(${m.id}, {is_orchestrator: ${m.is_orchestrator ? 0 : 1}})" class="px-1.5 py-0.5 rounded text-[10px] font-medium border transition ${m.is_orchestrator ? 'bg-purple-600/30 text-purple-300 border-purple-500/60' : 'bg-slate-900 text-slate-500 border-slate-800 hover:border-slate-700'}">Orchestrator</button>
           </div>
         </td>
         <td class="p-3"><input type="number" min="0" step="500" value="${m.max_input_tokens || 0}" onchange="patchModel(${m.id}, {max_input_tokens: parseInt(this.value) || 0})" title="0 = без лимита" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200" /></td>
@@ -495,5 +497,78 @@ async function probeAllModels() {
   }
 }
 
+async function loadMemoryGraph() {
+  const container = document.getElementById('memory-graph-list');
+  if (!container) return;
+  try {
+    const res = await fetch('/api/memory/graph');
+    if (!res.ok) {
+      container.innerHTML = `<div class="text-xs text-slate-500 p-3">Не удалось загрузить граф памяти.</div>`;
+      return;
+    }
+    const data = await res.json();
+    const nodes = data.nodes || data;
+    if (!nodes || !nodes.length) {
+      container.innerHTML = `<div class="text-xs text-slate-500 p-3 col-span-full">Граф памяти пуст.</div>`;
+      return;
+    }
+    container.innerHTML = nodes.map(n => {
+      const id = n.id !== undefined ? n.id : (n.key || n.name);
+      const nodeType = n.node_type || n.type || 'node';
+      const status = n.status || 'active';
+      const title = n.title || n.name || 'Без названия';
+      const content = n.content || n.description || '';
+      const edges = n.edges || n.links || n.related || [];
+      const edgesStr = Array.isArray(edges) && edges.length ? `<div class="text-[10px] text-slate-400 mt-1">Связи: ${edges.join(', ')}</div>` : '';
+
+      return `
+        <div class="card p-3 relative space-y-1.5 text-xs bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div class="flex items-center justify-between gap-2">
+            <span class="px-1.5 py-0.5 rounded bg-purple-900/40 text-purple-300 text-[10px] font-mono">${nodeType}</span>
+            <div class="flex items-center gap-2">
+              <span class="px-1.5 py-0.5 rounded ${status === 'completed' ? 'bg-emerald-900/40 text-emerald-300' : 'bg-amber-900/40 text-amber-300'} text-[10px]">${status}</span>
+              <button onclick="deleteMemoryNode('${id}')" class="text-slate-500 hover:text-rose-400 text-sm font-bold px-1">&times;</button>
+            </div>
+          </div>
+          <div class="font-bold text-white">${title}</div>
+          ${content ? `<div class="text-slate-300 text-[11px] line-clamp-3">${content}</div>` : ''}
+          ${edgesStr}
+        </div>
+      `;
+    }).join('');
+  } catch (e) {
+    console.error('Ошибка загрузки графа памяти:', e);
+    container.innerHTML = `<div class="text-xs text-rose-400 p-3">Ошибка загрузки графа памяти.</div>`;
+  }
+}
+
+async function completeActiveTask() {
+  try {
+    const res = await fetch('/api/memory/complete', { method: 'POST' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert('Ошибка завершения задачи: ' + (data.detail || res.status));
+    }
+    await loadMemoryGraph();
+  } catch (e) {
+    alert('Сетевая ошибка: ' + e.message);
+  }
+}
+
+async function deleteMemoryNode(id) {
+  if (!confirm('Удалить этот узел памяти?')) return;
+  try {
+    const res = await fetch(`/api/memory/node/${id}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert('Ошибка удаления узла: ' + (data.detail || res.status));
+    }
+    await loadMemoryGraph();
+  } catch (e) {
+    alert('Сетевая ошибка: ' + e.message);
+  }
+}
+
 fetchState();
+loadMemoryGraph();
 setInterval(fetchState, 4000);

@@ -40,6 +40,7 @@ async def init_db() -> None:
                 is_fast INTEGER DEFAULT 0,
                 is_audio_in INTEGER DEFAULT 0,
                 is_audio_out INTEGER DEFAULT 0,
+                is_orchestrator INTEGER DEFAULT 0,
                 iq_score INTEGER DEFAULT 5,
                 avg_ttft_ms REAL DEFAULT 1500.0,
                 penalty REAL DEFAULT 0.0,
@@ -66,6 +67,25 @@ async def init_db() -> None:
                 status TEXT,
                 details TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS memory_nodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_type TEXT DEFAULT 'fact',
+                title TEXT NOT NULL,
+                content TEXT DEFAULT '',
+                status TEXT DEFAULT 'active',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                relation TEXT DEFAULT 'related_to',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(source_id) REFERENCES memory_nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY(target_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+            );
             """
         )
 
@@ -75,6 +95,7 @@ async def init_db() -> None:
             "ALTER TABLE models ADD COLUMN archive_reason TEXT DEFAULT ''",
             "ALTER TABLE models ADD COLUMN is_audio_in INTEGER DEFAULT 0",
             "ALTER TABLE models ADD COLUMN is_audio_out INTEGER DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN is_orchestrator INTEGER DEFAULT 0",
             "ALTER TABLE providers ADD COLUMN cooldown_until REAL DEFAULT 0",
             "ALTER TABLE models ADD COLUMN max_input_tokens INTEGER DEFAULT 0",
             "ALTER TABLE models ADD COLUMN is_primary INTEGER DEFAULT 0",
@@ -83,6 +104,11 @@ async def init_db() -> None:
                 await db.execute(col_sql)
             except Exception:
                 pass
+
+        try:
+            await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(node_id UNINDEXED, title, content, tokenize='unicode61')")
+        except Exception:
+            pass
 
         await db.commit()
     finally:

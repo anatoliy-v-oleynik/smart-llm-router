@@ -24,6 +24,7 @@ from app.config import (
     TTFT_PENALTY_DIVISOR,
 )
 from app.database import get_db, get_next_api_key, log_event, set_provider_cooldown
+from app.orchestrator import tpm_tracker, plan_and_update_memory
 
 
 def log_debug_to_file(stage: str, data: any):
@@ -259,7 +260,13 @@ async def get_ranked_candidates(req_info: dict) -> list[dict]:
         if filtered:
             candidates = filtered
 
-    candidates.sort(key=lambda r: compute_score(r, req_info), reverse=True)
+    candidates.sort(
+        key=lambda r: (
+            tpm_tracker.has_budget(r["id"], r.get("max_input_tokens", 0), est),
+            compute_score(r, req_info)
+        ),
+        reverse=True,
+    )
     return candidates
 
 
@@ -333,7 +340,8 @@ async def _do_upstream_request(
     body: dict, 
     is_stream: bool, 
     tag_label: str,
-    fallback_start: float
+    fallback_start: float,
+    req_info: Optional[dict] = None
 ) -> Response:
     api_key = await get_next_api_key(candidate["prov_id"])
     base_url = candidate["base_url"].rstrip("/")
@@ -371,6 +379,8 @@ async def _do_upstream_request(
                 data = resp.json()
                 await record_success(candidate["id"], ttft_ms)
                 await log_event(tag_label, candidate["provider_name"], candidate["model_id"], ttft_ms, "OK")
+                est_tokens = req_info.get("estimated_tokens", 500) if req_info else 500
+                tpm_tracker.record(candidate["id"], est_tokens)
                 return data
             else:
                 if resp.status_code == 429:
@@ -416,6 +426,8 @@ async def _do_upstream_request(
 
             await record_success(candidate["id"], first_token_ms)
             await log_event(tag_label, candidate["provider_name"], candidate["model_id"], first_token_ms, "STREAM_OK")
+            est_tokens = req_info.get("estimated_tokens", 500) if req_info else 500
+            tpm_tracker.record(candidate["id"], est_tokens)
 
             async def stream_generator() -> AsyncGenerator[bytes, None]:
                 try:
@@ -458,7 +470,7 @@ async def _run_fallback_loop(req_info: dict, body: dict, is_stream: bool, tag_la
             last_err = f"Фолбэк прерван по таймауту ({MAX_FALLBACK_SECONDS}с). {last_err}"
             break
         try:
-            return await _do_upstream_request(candidate, body, is_stream, tag_label, fallback_start)
+            return await _do_upstream_request(candidate, body, is_stream, tag_label, fallback_start, req_info=req_info)
         except Exception as e:
             last_err = str(e)
             continue
@@ -468,6 +480,57 @@ async def _run_fallback_loop(req_info: dict, body: dict, is_stream: bool, tag_la
 
 async def handle_chat_completions(body: dict):
     req_info = classify_request(body)
+    
+    requested_model = str(body.get("model", "")).lower()
+    has_tools = bool(body.get("tools") or body.get("functions"))
+    
+    if requested_model == "orchestrator" and not has_tools:
+        last_user_text = ""
+        messages = body.get("messages", [])
+        for m in reversed(messages):
+            if isinstance(m, dict) and m.get("role") == "user":
+                content = m.get("content", "")
+                if isinstance(content, str):
+                    last_user_text = content
+                elif isinstance(content, list):
+                    text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    last_user_text = "\n".join(text_parts)
+                break
+                
+        async def internal_call_fn(candidate: dict, plan_messages: list):
+            sub_body = {
+                "model": candidate["model_id"],
+                "messages": plan_messages,
+                "stream": False,
+                "max_tokens": 1024
+            }
+            sub_req = classify_request(sub_body)
+            return await _do_upstream_request(candidate, sub_body, False, "orchestrator", time.perf_counter(), req_info=sub_req)
+            
+        plan = await plan_and_update_memory(last_user_text, internal_call_fn)
+        
+        req_info["task_type"] = plan.get("target_role", "auto")
+        target_role = plan.get("target_role", "auto")
+        if target_role in ("coding", "fast", "vision", "tools", "audio-in", "audio-out"):
+            req_info["explicit_tag"] = target_role
+        elif target_role == "auto":
+            req_info["explicit_tag"] = "auto"
+            
+        clean_instr = plan.get("clean_instruction")
+        if clean_instr and "messages" in body and isinstance(body["messages"], list):
+            for m in reversed(body["messages"]):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    if isinstance(m.get("content"), str):
+                        m["content"] = clean_instr
+                    elif isinstance(m.get("content"), list):
+                        for p in m["content"]:
+                            if isinstance(p, dict) and p.get("type") == "text":
+                                p["text"] = clean_instr
+                                break
+                    break
+            req_info = classify_request(body)
+            req_info["task_type"] = target_role
+
     is_stream = bool(body.get("stream", False))
 
     tag_label = req_info["explicit_tag"] or req_info["raw_model"]

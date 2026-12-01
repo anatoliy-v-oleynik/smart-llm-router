@@ -66,6 +66,7 @@
           <code class="px-1.5 py-0.5 bg-slate-800 text-slate-200 rounded">fast</code>
           <code class="px-1.5 py-0.5 bg-slate-800 text-orange-300 rounded">audio-in</code>
           <code class="px-1.5 py-0.5 bg-slate-800 text-orange-300 rounded">audio-out</code>
+          <code class="px-1.5 py-0.5 rounded bg-purple-900/50 text-purple-300 border border-purple-700/50">orchestrator</code>
         </div>
         <div class="flex flex-wrap items-center gap-4">
           <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
@@ -94,6 +95,7 @@
               <option value="fast">Только Fast</option>
               <option value="audio_in">Только Audio In (STT)</option>
               <option value="audio_out">Только Audio Out (TTS)</option>
+              <option value="orchestrator">Orchestrator</option>
             </select>
           </div>
         </div>
@@ -116,6 +118,24 @@
           </thead>
           <tbody id="models-tbody" class="divide-y divide-slate-800/70"></tbody>
         </table>
+      </div>
+
+      <!-- Память Оркестранта (Граф задач и фактов) -->
+      <div class="card p-4 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-bold text-white flex items-center gap-2">
+            <span>🧠</span> Память Оркестранта (Граф задач и фактов)
+          </h2>
+          <div class="flex items-center gap-2">
+            <button onclick="loadMemoryGraph()" class="px-3 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition">
+              Обновить граф
+            </button>
+            <button onclick="completeActiveTask()" class="px-3 py-1.5 text-xs rounded bg-purple-600 hover:bg-purple-500 text-white transition">
+              Завершить текущую задачу
+            </button>
+          </div>
+        </div>
+        <div id="memory-graph-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-3"></div>
       </div>
     </section>
 
