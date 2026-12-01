@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -171,9 +171,114 @@ async def chat_completions(body: dict):
     return await handle_chat_completions(body)
 
 
+def convert_responses_to_chat(body: dict) -> dict:
+    chat_body = {}
+    for key in ["model", "tools", "temperature"]:
+        if key in body:
+            chat_body[key] = body[key]
+    
+    chat_body["stream"] = False
+
+    if "max_output_tokens" in body:
+        chat_body["max_tokens"] = body["max_output_tokens"]
+    elif "max_tokens" in body:
+        chat_body["max_tokens"] = body["max_tokens"]
+
+    messages = []
+    instructions = body.get("instructions")
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    inp = body.get("input")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type == "message" or ("role" in item and "content" in item and item_type != "function_call_output"):
+                    role = item.get("role", "user")
+                    content = item.get("content", "")
+                    messages.append({"role": role, "content": content})
+                elif item_type == "function_call_output":
+                    call_id = item.get("call_id", item.get("id", ""))
+                    output = item.get("output", "")
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": str(output)
+                    })
+    chat_body["messages"] = messages
+    return chat_body
+
+
 @app.post("/v1/responses", dependencies=[Depends(verify_router_key)])
 async def responses_endpoint(body: dict):
-    return await handle_responses(body)
+    client_stream = body.get("stream", False)
+    chat_body = convert_responses_to_chat(body)
+    
+    res = await handle_chat_completions(chat_body)
+    
+    text = ""
+    tool_calls = None
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    resp_model = chat_body.get("model", "auto")
+
+    if isinstance(res, dict):
+        choices = res.get("choices", [])
+        if choices:
+            msg = choices[0].get("message", {})
+            text = msg.get("content") or ""
+            tool_calls = msg.get("tool_calls")
+        usage = res.get("usage", usage)
+        resp_model = res.get("model", resp_model)
+
+    output_list = [
+        {
+            "id": f"msg_{int(time.time())}",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]
+        }
+    ]
+    if tool_calls:
+        for tc in tool_calls:
+            func = tc.get("function", {})
+            output_list.append({
+                "id": tc.get("id", f"call_{int(time.time())}"),
+                "type": "function_call",
+                "name": func.get("name", ""),
+                "arguments": func.get("arguments", "{}"),
+                "call_id": tc.get("id", "")
+            })
+
+    if client_stream:
+        async def event_generator():
+            if text:
+                yield f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': text})}\n\n"
+            completed_obj = {
+                "id": f"resp_{int(time.time())}",
+                "object": "response",
+                "created_at": int(time.time()),
+                "status": "completed",
+                "model": resp_model,
+                "output": output_list,
+                "usage": usage
+            }
+            yield f"event: response.completed\ndata: {json.dumps(completed_obj)}\n\n"
+        
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+    else:
+        return {
+            "id": f"resp_{int(time.time())}",
+            "object": "response",
+            "created_at": int(time.time()),
+            "status": "completed",
+            "model": resp_model,
+            "output": output_list,
+            "usage": usage
+        }
 
 
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(verify_router_key)])
