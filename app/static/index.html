@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart LLM Router</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background-color: #0b0f19; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
+    .card { background-color: #111827; border: 1px solid #1f2937; border-radius: 0.75rem; }
+    .badge-on { background-color: #1d4ed8; color: #ffffff; border-color: #3b82f6; }
+    .badge-off { background-color: #1f2937; color: #6b7280; border-color: #374151; }
+    .badge-on-audio { background-color: #9a3412; color: #ffffff; border-color: #ea580c; }
+  </style>
+</head>
+<body class="min-h-screen p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-6">
+
+    <!-- Шапка -->
+    <header class="card p-4 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-3 h-3 rounded-full bg-emerald-400 animate-pulse"></div>
+        <div>
+          <h1 class="text-xl font-bold text-white">Smart LLM Router</h1>
+          <p class="text-xs text-slate-400">Авто-балансировка по скорости, IQ и меткам • OpenAI-совместимый шлюз (/v1)</p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button onclick="probeAllModels()" id="btn-probe-all"
+          class="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white transition disabled:opacity-50">
+          Протестировать все модели
+        </button>
+        <button onclick="openProviderModal()"
+          class="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white transition">
+          + Добавить провайдера
+        </button>
+      </div>
+    </header>
+
+    <!-- Навигация по вкладкам -->
+    <div class="flex gap-2 border-b border-slate-800 pb-2">
+      <button onclick="switchTab('board')" id="tab-board"
+        class="px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-white">
+        Живой рейтинг моделей
+      </button>
+      <button onclick="switchTab('providers')" id="tab-providers"
+        class="px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white">
+        Провайдеры и ключи
+      </button>
+      <button onclick="switchTab('logs')" id="tab-logs"
+        class="px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white">
+        Лог переключений
+      </button>
+    </div>
+
+    <!-- Вкладка 1: Живой рейтинг -->
+    <section id="view-board" class="space-y-4">
+      <div class="card p-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+        <div>
+          Виртуальные имена для <b>dsh</b>:
+          <code class="px-1.5 py-0.5 bg-slate-800 text-emerald-300 rounded">auto</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-sky-300 rounded">coding</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-purple-300 rounded">vision</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-amber-300 rounded">tools</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-slate-200 rounded">fast</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-orange-300 rounded">audio-in</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-orange-300 rounded">audio-out</code>
+        </div>
+        <div class="flex flex-wrap items-center gap-4">
+          <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
+            <input type="checkbox" id="only-available" checked onchange="renderModels()"
+              class="rounded bg-slate-800 border-slate-600 cursor-pointer" />
+            <span>Только доступные <span id="archive-counter" class="text-slate-400"></span></span>
+          </label>
+          
+          <button onclick="clearArchived()" id="btn-clear-archive"
+            class="hidden px-2 py-1 text-xs rounded bg-rose-900/50 hover:bg-rose-600 text-rose-200 transition">
+            Очистить архив
+          </button>
+
+          <div class="flex items-center gap-2">
+            <span>Фильтр:</span>
+            <select id="filter-tag" onchange="renderModels()" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-white">
+              <option value="all">Все модели</option>
+              <option value="vision">Только Vision</option>
+              <option value="coding">Только Coding</option>
+              <option value="tools">Только Tools (MCP)</option>
+              <option value="fast">Только Fast</option>
+              <option value="audio_in">Только Audio In (STT)</option>
+              <option value="audio_out">Только Audio Out (TTS)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-400 text-xs uppercase">
+              <th class="p-3">Вкл</th>
+              <th class="p-3">Провайдер / Модель</th>
+              <th class="p-3">Метки (клик для смены)</th>
+              <th class="p-3">Ум (IQ)</th>
+              <th class="p-3">Скорость (TTFT)</th>
+              <th class="p-3">Штраф</th>
+              <th class="p-3">Итоговый балл</th>
+              <th class="p-3 text-right">Действия</th>
+            </tr>
+          </thead>
+          <tbody id="models-tbody" class="divide-y divide-slate-800/70"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Вкладка 2: Провайдеры -->
+    <section id="view-providers" class="hidden space-y-4">
+      <div id="providers-list" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+    </section>
+
+    <!-- Вкладка 3: Логи -->
+    <section id="view-logs" class="hidden">
+      <div class="card overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-400 uppercase">
+              <th class="p-3">Время</th>
+              <th class="p-3">Запрос</th>
+              <th class="p-3">Провайдер / Модель</th>
+              <th class="p-3">TTFT</th>
+              <th class="p-3">Статус</th>
+              <th class="p-3">Детали</th>
+            </tr>
+          </thead>
+          <tbody id="logs-tbody" class="divide-y divide-slate-800/70"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- Модальное окно добавления/редактирования провайдера -->
+  <div id="provider-modal" class="fixed inset-0 bg-black/70 hidden items-center justify-center p-4 z-50">
+    <div class="card w-full max-w-lg p-6 space-y-4">
+      <div class="flex justify-between items-center">
+        <h2 id="modal-title" class="text-lg font-bold text-white">Добавить провайдера</h2>
+        <button onclick="closeProviderModal()" class="text-slate-400 hover:text-white text-xl">&times;</button>
+      </div>
+
+      <!-- Быстрые пресеты -->
+      <div class="space-y-1">
+        <label class="text-xs text-slate-400">Быстрый шаблон площадки:</label>
+        <div class="flex flex-wrap gap-1.5">
+          <button type="button" onclick="applyPreset('OpenRouter', 'https://openrouter.ai/api/v1', true)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">OpenRouter (:free)</button>
+          <button type="button" onclick="applyPreset('Groq', 'https://api.groq.com/openai/v1', false)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">Groq</button>
+          <button type="button" onclick="applyPreset('Cerebras', 'https://api.cerebras.ai/v1', false)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">Cerebras</button>
+          <button type="button" onclick="applyPreset('Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', false)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">Google Gemini</button>
+          <button type="button" onclick="applyPreset('Z.ai (GLM)', 'https://open.bigmodel.cn/api/paas/v4', false)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">Z.ai / Zhipu</button>
+          <button type="button" onclick="applyPreset('NVIDIA NIM', 'https://integrate.api.nvidia.com/v1', false)"
+            class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">NVIDIA NIM</button>
+        </div>
+      </div>
+
+      <input type="hidden" id="prov-id" />
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Название</label>
+        <input id="prov-name" type="text" placeholder="Например: Groq"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white" />
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Base URL (без /chat/completions)</label>
+        <input id="prov-url" type="text" placeholder="https://api.groq.com/openai/v1"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white" />
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">API-ключи (можно несколько, каждый с новой строки)</label>
+        <textarea id="prov-keys" rows="3" placeholder="gsk_...&#10;gsk_второй_ключ..."
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono"></textarea>
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Прокси для этого провайдера (необязательно)</label>
+        <input id="prov-proxy" type="text" placeholder="socks5h://xray:18001 или http://192.168.1.1:8080"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono" />
+      </div>
+
+      <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+        <input id="prov-only-free" type="checkbox" checked class="rounded bg-slate-800 border-slate-600" />
+        <span>Брать только бесплатные модели (фильтр <code>:free</code> для OpenRouter)</span>
+      </label>
+
+      <div class="flex justify-end gap-2 pt-2">
+        <button onclick="closeProviderModal()" class="px-4 py-2 rounded-lg bg-slate-800 text-sm text-slate-300">Отмена</button>
+        <button onclick="saveProvider()" id="btn-save-prov"
+          class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white disabled:opacity-50">
+          Сохранить и загрузить модели
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

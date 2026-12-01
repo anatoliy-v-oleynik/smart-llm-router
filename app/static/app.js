@@ -1,0 +1,483 @@
+let state = { providers: [], models: [], logs: [] };
+let currentTab = 'board';
+
+async function fetchState() {
+  try {
+    const res = await fetch('/api/state');
+    if (!res.ok) return;
+    state = await res.json();
+    renderModels();
+    renderProviders();
+    renderLogs();
+  } catch (e) {
+    console.error('Ошибка обновления состояния:', e);
+  }
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  ['board', 'providers', 'logs'].forEach(t => {
+    document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
+    const btn = document.getElementById(`tab-${t}`);
+    if (t === tab) {
+      btn.className = 'px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-white';
+    } else {
+      btn.className = 'px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white';
+    }
+  });
+  fetchState();
+}
+
+function renderModels() {
+  const tbody = document.getElementById('models-tbody');
+  const filter = document.getElementById('filter-tag').value;
+  const onlyAvailable = document.getElementById('only-available').checked;
+
+  const archivedCount = state.models.filter(m => m.archived).length;
+  document.getElementById('archive-counter').innerText =
+    archivedCount > 0 ? `(в архиве: ${archivedCount})` : '';
+    
+  const clearBtn = document.getElementById('btn-clear-archive');
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', archivedCount === 0);
+    clearBtn.innerText = `Очистить архив (${archivedCount})`;
+  }
+
+  let filtered = state.models;
+  if (onlyAvailable) {
+    filtered = filtered.filter(m => !m.archived);
+  }
+  if (filter === 'vision') filtered = filtered.filter(m => m.is_vision);
+  if (filter === 'coding') filtered = filtered.filter(m => m.is_coding);
+  if (filter === 'tools') filtered = filtered.filter(m => m.is_tools);
+  if (filter === 'fast') filtered = filtered.filter(m => m.is_fast);
+  if (filter === 'audio_in') filtered = filtered.filter(m => m.is_audio_in);
+  if (filter === 'audio_out') filtered = filtered.filter(m => m.is_audio_out);
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-500">
+      Нет моделей по выбранному фильтру.
+    </td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(m => {
+    const isArchived = !!m.archived;
+    const active = !isArchived && m.enabled && m.provider_enabled;
+    const statusDot = isArchived
+      ? 'bg-rose-500'
+      : !active
+        ? 'bg-slate-600'
+        : m.penalty >= 25
+          ? 'bg-amber-400'
+          : 'bg-emerald-400';
+
+    const tagBtn = (field, label, val, isAudio = false) => `
+      <button onclick="toggleTag(${m.id}, '${field}', ${val ? 0 : 1})"
+        class="px-2 py-0.5 text-xs rounded border transition ${val ? (isAudio ? 'badge-on-audio' : 'badge-on') : 'badge-off'}">
+        ${label}
+      </button>`;
+
+    const actionBtns = isArchived
+      ? `<button onclick="unarchiveModel(${m.id})"
+           class="px-2 py-1 text-xs rounded bg-emerald-700 hover:bg-emerald-600 text-white transition">
+           Достать из архива
+         </button>
+         <button onclick="deleteModel(${m.id})"
+           class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-rose-600 text-slate-400 hover:text-white transition">
+           ✕
+         </button>`
+      : `<button onclick="probeModel(${m.id}, this)"
+           class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-indigo-600 text-slate-200 transition">
+           Тест
+         </button>
+         <button onclick="deleteModel(${m.id})"
+           class="px-2 py-1 text-xs rounded bg-slate-800 hover:bg-rose-600 text-slate-400 hover:text-white transition">
+           ✕
+         </button>`;
+
+    return `
+      <tr class="${active ? '' : 'opacity-45'} hover:bg-slate-800/40">
+        <td class="p-3">
+          ${isArchived
+            ? '<span class="text-[11px] text-rose-400 font-semibold">АРХИВ</span>'
+            : `<input type="checkbox" ${m.enabled ? 'checked' : ''}
+                 onchange="patchModel(${m.id}, {enabled: this.checked ? 1 : 0})"
+                 class="rounded bg-slate-800 border-slate-600 cursor-pointer" />`
+          }
+        </td>
+        <td class="p-3">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full ${statusDot} shrink-0"></span>
+            <div>
+              <div class="font-medium text-white font-mono text-xs">${m.model_id}</div>
+              <div class="text-xs text-slate-400">${m.provider_name}</div>
+              ${isArchived && m.archive_reason
+                ? `<div class="text-[11px] text-rose-400 mt-0.5">Причина архива: ${m.archive_reason}</div>`
+                : m.last_error
+                  ? `<div class="text-[11px] text-amber-400 mt-0.5">${m.last_error}</div>`
+                  : ''
+              }
+            </div>
+          </div>
+        </td>
+        <td class="p-3">
+          <div class="flex flex-wrap gap-1">
+            ${tagBtn('is_vision', 'Vision', m.is_vision)}
+            ${tagBtn('is_coding', 'Coding', m.is_coding)}
+            ${tagBtn('is_tools', 'Tools', m.is_tools)}
+            ${tagBtn('is_fast', 'Fast', m.is_fast)}
+            ${tagBtn('is_audio_in', 'Audio In', m.is_audio_in, true)}
+            ${tagBtn('is_audio_out', 'Audio Out', m.is_audio_out, true)}
+          </div>
+        </td>
+        <td class="p-3">
+          <div class="flex items-center gap-1.5">
+            <input type="range" min="1" max="10" value="${m.iq_score}"
+              onchange="patchModel(${m.id}, {iq_score: parseInt(this.value)})"
+              class="w-16 accent-indigo-500 cursor-pointer" />
+            <span class="text-xs font-bold text-slate-200 w-4">${m.iq_score}</span>
+          </div>
+        </td>
+        <td class="p-3 font-mono text-xs text-slate-300">${Math.round(m.avg_ttft_ms)} мс</td>
+        <td class="p-3 font-mono text-xs ${m.penalty > 0 ? 'text-rose-400 font-bold' : 'text-slate-500'}">
+          ${m.penalty > 0 ? '-' + Math.round(m.penalty) : '0'}
+        </td>
+        <td class="p-3 font-mono text-sm font-bold text-emerald-400">${isArchived ? '—' : m.live_score}</td>
+        <td class="p-3 text-right space-x-1 whitespace-nowrap">${actionBtns}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderProviders() {
+  const container = document.getElementById('providers-list');
+  if (!state.providers.length) {
+    container.innerHTML = `<div class="card p-6 text-slate-500 text-sm">Провайдеры ещё не добавлены.</div>`;
+    return;
+  }
+
+  const now = Date.now() / 1000;
+
+  container.innerHTML = state.providers.map(p => {
+    const cooldownLeft = p.cooldown_until && p.cooldown_until > now
+      ? Math.round(p.cooldown_until - now)
+      : 0;
+    const cooldownBadge = cooldownLeft > 0
+      ? `<span class="text-xs px-2 py-0.5 rounded bg-rose-900/50 text-rose-300">429: ждать ${cooldownLeft}с</span>`
+      : '';
+
+    return `
+    <div class="card p-4 space-y-3">
+      <div class="flex justify-between items-start">
+        <div>
+          <div class="flex items-center gap-2">
+            <h3 class="font-bold text-white">${p.name}</h3>
+            <span class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300">Ключей: ${p.keys_count}</span>
+            ${p.proxy_url ? `<span class="text-xs px-2 py-0.5 rounded bg-amber-900/50 text-amber-300">Proxy</span>` : ''}
+            ${p.only_free ? `<span class="text-xs px-2 py-0.5 rounded bg-emerald-900/50 text-emerald-300">:free only</span>` : ''}
+            ${cooldownBadge}
+          </div>
+          <div class="text-xs text-slate-400 font-mono mt-1">${p.base_url}</div>
+        </div>
+        <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+          <input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="toggleProvider(${p.id}, this.checked)" />
+          Активен
+        </label>
+      </div>
+
+      <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-800">
+        <button onclick="syncProvider(${p.id}, this)"
+          class="px-2.5 py-1.5 text-xs rounded bg-indigo-600 hover:bg-indigo-500 text-white">
+          Стянуть модели с API
+        </button>
+        <button onclick="promptManualModel(${p.id})"
+          class="px-2.5 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
+          + Модель вручную
+        </button>
+        <button onclick="editProvider(${p.id})"
+          class="px-2.5 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
+          Изменить
+        </button>
+        <button onclick="deleteProvider(${p.id})"
+          class="px-2.5 py-1.5 text-xs rounded bg-rose-900/50 hover:bg-rose-600 text-rose-200 ml-auto">
+          Удалить
+        </button>
+      </div>
+    </div>
+  `}).join('');
+}
+
+function renderLogs() {
+  const tbody = document.getElementById('logs-tbody');
+  if (!state.logs.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-500">Запросов пока не было.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = state.logs.map(l => {
+    const dt = new Date(l.timestamp * 1000).toLocaleTimeString();
+    const ok = l.status.includes('OK');
+    return `
+      <tr>
+        <td class="p-3 font-mono text-slate-400">${dt}</td>
+        <td class="p-3"><span class="px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 font-mono">${l.requested_tag}</span></td>
+        <td class="p-3 font-mono text-white">${l.selected_provider} / ${l.selected_model}</td>
+        <td class="p-3 font-mono text-slate-300">${l.ttft_ms} мс</td>
+        <td class="p-3 font-bold ${ok ? 'text-emerald-400' : 'text-amber-400'}">${l.status}</td>
+        <td class="p-3 text-slate-400 truncate max-w-xs">${l.details || '—'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openProviderModal() {
+  document.getElementById('modal-title').innerText = 'Добавить провайдера';
+  document.getElementById('prov-id').value = '';
+  document.getElementById('prov-name').value = '';
+  document.getElementById('prov-url').value = '';
+  document.getElementById('prov-keys').value = '';
+  document.getElementById('prov-proxy').value = '';
+  document.getElementById('prov-only-free').checked = true;
+  document.getElementById('provider-modal').classList.remove('hidden');
+  document.getElementById('provider-modal').classList.add('flex');
+}
+
+function editProvider(id) {
+  const p = state.providers.find(x => x.id === id);
+  if (!p) return;
+  document.getElementById('modal-title').innerText = 'Редактировать провайдера';
+  document.getElementById('prov-id').value = p.id;
+  document.getElementById('prov-name').value = p.name;
+  document.getElementById('prov-url').value = p.base_url;
+  document.getElementById('prov-keys').value = p.api_keys_text;
+  document.getElementById('prov-proxy').value = p.proxy_url || '';
+  document.getElementById('prov-only-free').checked = !!p.only_free;
+  document.getElementById('provider-modal').classList.remove('hidden');
+  document.getElementById('provider-modal').classList.add('flex');
+}
+
+function closeProviderModal() {
+  document.getElementById('provider-modal').classList.add('hidden');
+  document.getElementById('provider-modal').classList.remove('flex');
+}
+
+function applyPreset(name, url, onlyFree) {
+  const keysEl = document.getElementById('prov-keys');
+  if (keysEl.value.trim() && !confirm('Поле API-ключей не пустое. Очистить его при смене шаблона?')) {
+    // ничего не очищаем
+  } else {
+    keysEl.value = '';
+  }
+  document.getElementById('prov-name').value = name;
+  document.getElementById('prov-url').value = url;
+  document.getElementById('prov-only-free').checked = onlyFree;
+}
+
+async function saveProvider() {
+  const id = document.getElementById('prov-id').value;
+  const existing = id ? state.providers.find(p => p.id === parseInt(id)) : null;
+  const enabled = existing ? !!existing.enabled : true;
+
+  const payload = {
+    name: document.getElementById('prov-name').value.trim(),
+    base_url: document.getElementById('prov-url').value.trim(),
+    api_keys_text: document.getElementById('prov-keys').value,
+    proxy_url: document.getElementById('prov-proxy').value.trim(),
+    only_free: document.getElementById('prov-only-free').checked,
+    enabled: enabled,
+  };
+
+  if (!payload.name || !payload.base_url) {
+    alert('Название и Base URL обязательны');
+    return;
+  }
+
+  const btn = document.getElementById('btn-save-prov');
+  btn.disabled = true;
+  btn.innerText = 'Сохранение...';
+
+  try {
+    const url = id ? `/api/providers/${id}` : '/api/providers';
+    const method = id ? 'PUT' : 'POST';
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || 'Ошибка сохранения');
+    } else {
+      closeProviderModal();
+      await fetchState();
+      if (data.sync && !data.sync.ok) {
+        alert('Провайдер сохранён, но авто-загрузка моделей вернула ошибку: ' + data.sync.error);
+      }
+    }
+  } catch (e) {
+    alert('Сетевая ошибка при сохранении: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Сохранить и загрузить модели';
+  }
+}
+
+async function toggleProvider(id, enabled) {
+  const p = state.providers.find(x => x.id === id);
+  if (!p) return;
+  try {
+    await fetch(`/api/providers/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: p.name,
+        base_url: p.base_url,
+        api_keys_text: p.api_keys_text,
+        proxy_url: p.proxy_url || '',
+        only_free: !!p.only_free,
+        enabled: enabled,
+      }),
+    });
+  } finally {
+    await fetchState();
+  }
+}
+
+async function deleteProvider(id) {
+  if (!confirm('Удалить провайдера и все его модели?')) return;
+  try {
+    await fetch(`/api/providers/${id}`, { method: 'DELETE' });
+  } finally {
+    await fetchState();
+  }
+}
+
+async function syncProvider(id, btn) {
+  btn.disabled = true;
+  btn.innerText = 'Загрузка...';
+  try {
+    const res = await fetch(`/api/providers/${id}/sync`, { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) {
+      alert('Ошибка синхронизации: ' + data.error);
+    } else {
+      alert(`Готово! Добавлено новых моделей: ${data.added}, уже было: ${data.existing}`);
+    }
+    await fetchState();
+  } catch (e) {
+    alert('Сетевая ошибка: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Стянуть модели с API';
+  }
+}
+
+async function promptManualModel(providerId) {
+  const modelId = prompt('Введите точное имя модели (например: glm-4.6v-flash):');
+  if (!modelId || !modelId.trim()) return;
+  try {
+    await fetch('/api/models/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_id: providerId, model_id: modelId.trim() }),
+    });
+  } finally {
+    await fetchState();
+  }
+}
+
+async function toggleTag(id, field, val) {
+  await patchModel(id, { [field]: val });
+}
+
+async function patchModel(id, patch) {
+  try {
+    await fetch(`/api/models/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  } finally {
+    await fetchState();
+  }
+}
+
+async function unarchiveModel(id) {
+  await patchModel(id, {
+    archived: 0,
+    archive_reason: '',
+    enabled: 1,
+    penalty: 0,
+  });
+}
+
+async function clearArchived() {
+  if (!confirm('Удалить все архивные модели? Это действие необратимо.')) return;
+  try {
+    const res = await fetch('/api/models/archived', { method: 'DELETE' });
+    const data = await res.json();
+    if (data.ok) {
+      alert(`Удалено моделей: ${data.deleted}`);
+    }
+  } finally {
+    await fetchState();
+  }
+}
+
+async function deleteModel(id) {
+  if (!confirm('Удалить модель из базы роутера?')) return;
+  try {
+    await fetch(`/api/models/${id}`, { method: 'DELETE' });
+  } finally {
+    await fetchState();
+  }
+}
+
+async function probeModel(id, btn) {
+  btn.disabled = true;
+  btn.innerText = '...';
+  try {
+    const res = await fetch(`/api/models/${id}/probe`, { method: 'POST' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert('Ошибка теста: ' + (data.detail || res.status));
+    }
+  } catch (e) {
+    alert('Сетевая ошибка при тесте: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Тест';
+    await fetchState();
+  }
+}
+
+async function probeAllModels() {
+  const activeCount = state.models.filter(m => !m.archived && m.enabled && m.provider_enabled).length;
+  if (!activeCount) {
+    alert('Нет активных моделей для теста.');
+    return;
+  }
+  if (!confirm(`Будет протестировано ${activeCount} моделей последовательно. Это может занять несколько минут. Продолжить?`)) {
+    return;
+  }
+  const btn = document.getElementById('btn-probe-all');
+  btn.disabled = true;
+  btn.innerText = 'Тестируем все модели...';
+  try {
+    const res = await fetch('/api/probe-all', { method: 'POST' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert('Ошибка: ' + (data.detail || res.status));
+    }
+  } catch (e) {
+    alert('Сетевая ошибка: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Протестировать все модели';
+    await fetchState();
+  }
+}
+
+fetchState();
+setInterval(fetchState, 4000);

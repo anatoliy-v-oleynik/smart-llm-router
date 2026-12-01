@@ -1,0 +1,165 @@
+import json
+import time
+import aiosqlite
+from app.config import DB_PATH
+
+
+async def get_db() -> aiosqlite.Connection:
+    db = await aiosqlite.connect(DB_PATH)
+    db.row_factory = aiosqlite.Row
+    await db.execute("PRAGMA journal_mode=WAL;")
+    await db.execute("PRAGMA foreign_keys=ON;")
+    return db
+
+
+async def init_db() -> None:
+    db = await get_db()
+    try:
+        await db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS providers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_keys TEXT NOT NULL,
+                key_index INTEGER DEFAULT 0,
+                proxy_url TEXT DEFAULT '',
+                only_free INTEGER DEFAULT 1,
+                enabled INTEGER DEFAULT 1,
+                cooldown_until REAL DEFAULT 0,
+                created_at REAL DEFAULT (unixepoch())
+            );
+
+            CREATE TABLE IF NOT EXISTS models (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                model_id TEXT NOT NULL,
+                is_vision INTEGER DEFAULT 0,
+                is_coding INTEGER DEFAULT 0,
+                is_tools INTEGER DEFAULT 0,
+                is_fast INTEGER DEFAULT 0,
+                is_audio_in INTEGER DEFAULT 0,
+                is_audio_out INTEGER DEFAULT 0,
+                iq_score INTEGER DEFAULT 5,
+                avg_ttft_ms REAL DEFAULT 1500.0,
+                penalty REAL DEFAULT 0.0,
+                success_count INTEGER DEFAULT 0,
+                error_count INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                last_checked REAL DEFAULT 0,
+                enabled INTEGER DEFAULT 1,
+                archived INTEGER DEFAULT 0,
+                archive_reason TEXT DEFAULT '',
+                UNIQUE(provider_id, model_id),
+                FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL DEFAULT (unixepoch()),
+                requested_tag TEXT,
+                selected_provider TEXT,
+                selected_model TEXT,
+                ttft_ms REAL,
+                status TEXT,
+                details TEXT
+            );
+            """
+        )
+
+        # Мягкое добавление новых колонок в существующую БД
+        for col_sql in [
+            "ALTER TABLE models ADD COLUMN archived INTEGER DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN archive_reason TEXT DEFAULT ''",
+            "ALTER TABLE models ADD COLUMN is_audio_in INTEGER DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN is_audio_out INTEGER DEFAULT 0",
+            "ALTER TABLE providers ADD COLUMN cooldown_until REAL DEFAULT 0",
+        ]:
+            try:
+                await db.execute(col_sql)
+            except Exception:
+                pass
+
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def get_next_api_key(provider_id: int) -> str:
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT api_keys, key_index FROM providers WHERE id = ?", (provider_id,)
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return ""
+        keys = [k.strip() for k in json.loads(row["api_keys"]) if k.strip()]
+        if not keys:
+            return ""
+        idx = row["key_index"] % len(keys)
+        next_idx = (idx + 1) % len(keys)
+        await db.execute(
+            "UPDATE providers SET key_index = ? WHERE id = ?", (next_idx, provider_id)
+        )
+        await db.commit()
+        return keys[idx]
+    finally:
+        await db.close()
+
+
+async def log_event(
+    requested_tag: str,
+    provider_name: str,
+    model_id: str,
+    ttft_ms: float,
+    status: str,
+    details: str = "",
+) -> None:
+    from app.config import LOG_KEEP_COUNT
+    db = await get_db()
+    try:
+        await db.execute(
+            """
+            INSERT INTO request_logs
+            (timestamp, requested_tag, selected_provider, selected_model, ttft_ms, status, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (time.time(), requested_tag, provider_name, model_id, round(ttft_ms, 1), status, details),
+        )
+        
+        # Чистим не каждый раз, а когда накопилось вдвое больше лимита
+        cur = await db.execute("SELECT COUNT(*) as c FROM request_logs")
+        total = (await cur.fetchone())["c"]
+        if total > LOG_KEEP_COUNT * 2:
+            await db.execute(
+                "DELETE FROM request_logs WHERE id NOT IN "
+                "(SELECT id FROM request_logs ORDER BY id DESC LIMIT ?)",
+                (LOG_KEEP_COUNT,),
+            )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def set_provider_cooldown(provider_id: int, seconds: int) -> None:
+    db = await get_db()
+    try:
+        until = time.time() + seconds
+        await db.execute(
+            "UPDATE providers SET cooldown_until = ? WHERE id = ?", (until, provider_id)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def clear_archived_models() -> int:
+    db = await get_db()
+    try:
+        cur = await db.execute("DELETE FROM models WHERE archived = 1")
+        deleted = cur.rowcount
+        await db.commit()
+        return deleted
+    finally:
+        await db.close()

@@ -1,0 +1,366 @@
+import asyncio
+import json
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from app.classifier import classify_request
+from app.config import ROUTER_API_KEY
+from app.database import clear_archived_models, get_db, init_db
+from app.router_engine import (
+    compute_score,
+    decay_penalties_loop,
+    handle_audio_speech,
+    handle_audio_transcriptions,
+    handle_chat_completions,
+    handle_responses,
+)
+from app.scanner import infer_capabilities, probe_single_model, sync_provider_models
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    task = asyncio.create_task(decay_penalties_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="Smart LLM Router", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    # Пропускаем логирование статики и частых запросов состояния
+    if request.url.path not in ("/api/state", "/static/app.js", "/static/index.html", "/"):
+        print(f"[INCOMING] {request.method} {request.url.path}")
+    response = await call_next(request)
+    return response
+
+
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def verify_router_key(authorization: Optional[str] = Header(None)):
+    if not ROUTER_API_KEY:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = authorization.split(" ", 1)[1].strip()
+    if token != ROUTER_API_KEY:
+        raise HTTPException(status_code=403, detail="Invalid ROUTER_API_KEY")
+
+
+# --- Pydantic схемы для GUI ---
+
+
+class ProviderCreate(BaseModel):
+    name: str
+    base_url: str
+    api_keys_text: str
+    proxy_url: str = ""
+    only_free: bool = True
+
+
+class ProviderUpdate(BaseModel):
+    name: str
+    base_url: str
+    api_keys_text: str
+    proxy_url: str = ""
+    only_free: bool = True
+    enabled: bool = True
+
+
+class ModelPatch(BaseModel):
+    is_vision: Optional[int] = None
+    is_coding: Optional[int] = None
+    is_tools: Optional[int] = None
+    is_fast: Optional[int] = None
+    is_audio_in: Optional[int] = None
+    is_audio_out: Optional[int] = None
+    iq_score: Optional[int] = None
+    enabled: Optional[int] = None
+    penalty: Optional[float] = None
+    archived: Optional[int] = None
+    archive_reason: Optional[str] = None
+
+
+class ManualModelCreate(BaseModel):
+    provider_id: int
+    model_id: str
+
+
+# --- Веб-интерфейс ---
+
+
+@app.get("/")
+async def index():
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+# --- OpenAI-совместимый API ---
+
+
+@app.get("/v1/models", dependencies=[Depends(verify_router_key)])
+async def list_virtual_models():
+    virtual = [
+        {"id": "auto", "object": "model", "owned_by": "smart-router"},
+        {"id": "coding", "object": "model", "owned_by": "smart-router"},
+        {"id": "vision", "object": "model", "owned_by": "smart-router"},
+        {"id": "tools", "object": "model", "owned_by": "smart-router"},
+        {"id": "fast", "object": "model", "owned_by": "smart-router"},
+        {"id": "audio-in", "object": "model", "owned_by": "smart-router"},
+        {"id": "audio-out", "object": "model", "owned_by": "smart-router"},
+    ]
+    db = await get_db()
+    try:
+        cur = await db.execute("SELECT DISTINCT model_id FROM models WHERE enabled = 1 AND archived = 0")
+        for r in await cur.fetchall():
+            virtual.append({"id": r["model_id"], "object": "model", "owned_by": "upstream"})
+    finally:
+        await db.close()
+    return {"object": "list", "data": virtual}
+
+
+@app.post("/v1/chat/completions", dependencies=[Depends(verify_router_key)])
+async def chat_completions(body: dict):
+    return await handle_chat_completions(body)
+
+
+@app.post("/v1/responses", dependencies=[Depends(verify_router_key)])
+async def responses_endpoint(body: dict):
+    return await handle_responses(body)
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(verify_router_key)])
+async def audio_transcriptions(request: Request, file: UploadFile = File(...)):
+    form = await request.form()
+    form_dict = {k: str(v) for k, v in form.items() if k != "file"}
+    file_bytes = await file.read()
+    return await handle_audio_transcriptions(
+        form_dict, file_bytes, file.filename or "audio.mp3", file.content_type or "audio/mpeg"
+    )
+
+
+@app.post("/v1/audio/speech", dependencies=[Depends(verify_router_key)])
+async def audio_speech(body: dict):
+    return await handle_audio_speech(body)
+
+
+# --- Внутреннее API для управления из GUI ---
+
+
+@app.get("/api/state")
+async def get_full_state():
+    db = await get_db()
+    try:
+        p_cur = await db.execute("SELECT * FROM providers ORDER BY id DESC")
+        providers = []
+        for row in await p_cur.fetchall():
+            d = dict(row)
+            keys = json.loads(d["api_keys"]) if d["api_keys"] else []
+            d["keys_count"] = len(keys)
+            d["api_keys_text"] = "\n".join(keys)
+            providers.append(d)
+
+        m_cur = await db.execute(
+            """
+            SELECT m.*, p.name as provider_name, p.enabled as provider_enabled
+            FROM models m
+            JOIN providers p ON p.id = m.provider_id
+            """
+        )
+        dummy_req = classify_request({"model": "auto", "messages": []})
+        models = []
+        for row in await m_cur.fetchall():
+            d = dict(row)
+            d["live_score"] = round(compute_score(d, dummy_req), 1)
+            models.append(d)
+
+        models.sort(
+            key=lambda x: (
+                not x.get("archived", 0),
+                x.get("enabled", 0),
+                x.get("provider_enabled", 0),
+                x["live_score"],
+            ),
+            reverse=True,
+        )
+
+        l_cur = await db.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT 40")
+        logs = [dict(r) for r in await l_cur.fetchall()]
+
+        return {"providers": providers, "models": models, "logs": logs}
+    finally:
+        await db.close()
+
+
+@app.post("/api/providers")
+async def add_provider(item: ProviderCreate):
+    keys = [k.strip() for k in item.api_keys_text.splitlines() if k.strip()]
+    if not keys:
+        raise HTTPException(status_code=400, detail="Добавьте хотя бы один API-ключ")
+
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            """
+            INSERT INTO providers (name, base_url, api_keys, proxy_url, only_free, enabled)
+            VALUES (?, ?, ?, ?, ?, 1)
+            """,
+            (
+                item.name.strip(),
+                item.base_url.strip().rstrip("/"),
+                json.dumps(keys),
+                item.proxy_url.strip(),
+                int(item.only_free),
+            ),
+        )
+        await db.commit()
+        prov_id = cur.lastrowid
+    finally:
+        await db.close()
+
+    sync_res = await sync_provider_models(prov_id)
+    return {"ok": True, "provider_id": prov_id, "sync": sync_res}
+
+
+@app.put("/api/providers/{provider_id}")
+async def update_provider(provider_id: int, item: ProviderUpdate):
+    keys = [k.strip() for k in item.api_keys_text.splitlines() if k.strip()]
+    db = await get_db()
+    try:
+        await db.execute(
+            """
+            UPDATE providers
+            SET name = ?, base_url = ?, api_keys = ?, proxy_url = ?, only_free = ?, enabled = ?
+            WHERE id = ?
+            """,
+            (
+                item.name.strip(),
+                item.base_url.strip().rstrip("/"),
+                json.dumps(keys),
+                item.proxy_url.strip(),
+                int(item.only_free),
+                int(item.enabled),
+                provider_id,
+            ),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.delete("/api/providers/{provider_id}")
+async def delete_provider(provider_id: int):
+    db = await get_db()
+    try:
+        await db.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.post("/api/providers/{provider_id}/sync")
+async def api_sync_provider(provider_id: int):
+    return await sync_provider_models(provider_id)
+
+
+@app.post("/api/models/manual")
+async def add_manual_model(item: ManualModelCreate):
+    caps = infer_capabilities({"id": item.model_id.strip()})
+    db = await get_db()
+    try:
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO models
+            (provider_id, model_id, is_vision, is_coding, is_tools, is_fast, is_audio_in, is_audio_out, iq_score, enabled, archived, archive_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
+            """,
+            (
+                item.provider_id,
+                item.model_id.strip(),
+                caps["is_vision"],
+                caps["is_coding"],
+                caps["is_tools"],
+                caps["is_fast"],
+                caps["is_audio_in"],
+                caps["is_audio_out"],
+                caps["iq_score"],
+            ),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.patch("/api/models/{model_id}")
+async def patch_model(model_id: int, patch: ModelPatch):
+    updates = {k: v for k, v in patch.model_dump().items() if v is not None}
+    if not updates:
+        return {"ok": True}
+    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+    values = list(updates.values()) + [model_id]
+
+    db = await get_db()
+    try:
+        await db.execute(f"UPDATE models SET {set_clause} WHERE id = ?", values)
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.delete("/api/models/archived")
+async def clear_archived():
+    deleted = await clear_archived_models()
+    return {"ok": True, "deleted": deleted}
+
+
+@app.delete("/api/models/{model_id}")
+async def delete_model(model_id: int):
+    db = await get_db()
+    try:
+        await db.execute("DELETE FROM models WHERE id = ?", (model_id,))
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.post("/api/models/{model_id}/probe")
+async def api_probe_model(model_id: int):
+    return await probe_single_model(model_id)
+
+
+@app.post("/api/probe-all")
+async def api_probe_all():
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            """
+            SELECT m.id FROM models m
+            JOIN providers p ON p.id = m.provider_id
+            WHERE m.enabled = 1 AND m.archived = 0 AND p.enabled = 1
+            """
+        )
+        ids = [r["id"] for r in await cur.fetchall()]
+    finally:
+        await db.close()
+
+    results = []
+    for mid in ids:
+        res = await probe_single_model(mid)
+        results.append({"id": mid, **res})
+
+    return {"ok": True, "tested": len(results), "results": results}

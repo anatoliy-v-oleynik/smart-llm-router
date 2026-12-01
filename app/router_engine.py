@@ -1,0 +1,664 @@
+import asyncio
+import json
+import os
+import time
+import uuid
+from datetime import datetime
+from typing import AsyncGenerator
+import httpx
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from app.classifier import classify_request
+from app.config import (
+    DEBUG_LOG_PATH,
+    DEFAULT_TIMEOUT_SEC,
+    FIRST_TOKEN_TIMEOUT_SEC,
+    IQ_WEIGHT,
+    MAX_FALLBACK_SECONDS,
+    PENALTY_DECAY_INTERVAL_SEC,
+    PENALTY_DECAY_STEP,
+    PENALTY_ON_ERROR,
+    PENALTY_ON_SLOW,
+    PROVIDER_COOLDOWN_SEC,
+    TTFT_PENALTY_DIVISOR,
+)
+from app.database import get_db, get_next_api_key, log_event, set_provider_cooldown
+
+
+def log_debug_to_file(stage: str, data: any):
+    """Пишет отладочную информацию в файл."""
+    try:
+        log_dir = os.path.dirname(DEBUG_LOG_PATH)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"\n{'='*80}\n")
+            f.write(f"[{timestamp}] {stage}\n")
+            f.write(f"{'='*80}\n")
+            if isinstance(data, (dict, list)):
+                f.write(json.dumps(data, indent=2, ensure_ascii=False))
+            else:
+                f.write(str(data))
+            f.write("\n")
+    except Exception as e:
+        print(f"Ошибка записи лога: {e}")
+
+
+def sanitize_body_for_upstream(body: dict, candidate: dict) -> dict:
+    """
+    Адаптирует тело запроса под особенности конкретного провайдера.
+    Защищает от HTTP 400 и чинит битые цепочки tool_calls.
+    """
+    out = dict(body)
+    provider_name = candidate.get("provider_name", "").lower()
+    model_id = candidate.get("model_id", "").lower()
+
+    # 1. Умный лимит токенов под конкретную модель/провайдера
+    if "max_completion_tokens" in out:
+        if "max_tokens" not in out:
+            out["max_tokens"] = out["max_completion_tokens"]
+        del out["max_completion_tokens"]
+
+    if "max_tokens" not in out or out["max_tokens"] is None:
+        out["max_tokens"] = 4096 # Дефолт, если клиент вообще не прислал
+
+    # Умное ограничение: если провайдер строгий — режем лимит
+    if "groq" in provider_name:
+        if "gpt-oss" in model_id or "qwen" in model_id:
+            out["max_tokens"] = min(out["max_tokens"], 8192)
+        else:
+            out["max_tokens"] = min(out["max_tokens"], 4096)
+    elif "gemini" in provider_name:
+        out["max_tokens"] = min(out["max_tokens"], 8192)
+    # Для AntLing (или других) мы не режем лимит, оставляем как есть.
+
+    # 2. Чистим запрещенные поля
+    for key in ["logprobs", "top_logprobs", "logit_bias", "user", "seed", "frequency_penalty", "presence_penalty"]:
+        out.pop(key, None)
+
+    # 3. ИСПРАВЛЕНИЕ ИСТОРИИ ИНСТРУМЕНТОВ
+    if "messages" in out and isinstance(out["messages"], list):
+        fixed_messages = []
+        pending_tool_ids = set()
+
+        for msg in out["messages"]:
+            m = dict(msg)
+            if m.get("content") is None:
+                m["content"] = ""
+
+            role = m.get("role")
+
+            # Если это вызов инструмента
+            if role == "assistant" and m.get("tool_calls"):
+                valid_tcs = []
+                for tc in m["tool_calls"]:
+                    if isinstance(tc, dict) and "id" in tc:
+                        pending_tool_ids.add(tc["id"])
+                        if isinstance(tc.get("function", {}).get("arguments"), dict):
+                            tc["function"]["arguments"] = json.dumps(tc["function"]["arguments"])
+                        valid_tcs.append(tc)
+                m["tool_calls"] = valid_tcs
+
+            # Если это ответ инструмента
+            elif role == "tool":
+                if m.get("tool_call_id") in pending_tool_ids:
+                    pending_tool_ids.remove(m["tool_call_id"])
+                else:
+                    continue # Ответ на несуществующий вызов — пропускаем
+
+            fixed_messages.append(m)
+
+        # Если остались "висячие" вызовы
+        if pending_tool_ids and ("groq" in provider_name or "gemini" in provider_name):
+            final_msgs = []
+            for m in fixed_messages:
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    valid_tcs = [tc for tc in m["tool_calls"] if tc.get("id") not in pending_tool_ids]
+                    if valid_tcs:
+                        m["tool_calls"] = valid_tcs
+                        final_msgs.append(m)
+                    elif m.get("content"):
+                        del m["tool_calls"]
+                        final_msgs.append(m)
+                else:
+                    final_msgs.append(m)
+            out["messages"] = final_msgs
+        else:
+            out["messages"] = fixed_messages
+
+    # 4. Специфичный фикс для Gemini
+    if "gemini" in provider_name and "tools" in out:
+        valid_tools = []
+        for tool in out["tools"]:
+            if isinstance(tool, dict) and tool.get("type") == "function":
+                func = tool.get("function", {})
+                if "parameters" not in func or not isinstance(func["parameters"], dict):
+                    func["parameters"] = {"type": "object", "properties": {}}
+                valid_tools.append(tool)
+        out["tools"] = valid_tools
+
+    return out
+
+
+def compute_score(row: dict, req_info: dict) -> float:
+    iq = float(row["iq_score"] or 5)
+    penalty = float(row["penalty"] or 0.0)
+    ttft = float(row["avg_ttft_ms"] or 1500.0)
+
+    latency_penalty = min(ttft / TTFT_PENALTY_DIVISOR, 30.0)
+    bonus = 0.0
+
+    if req_info["needs_coding"] and row["is_coding"]:
+        bonus += 15.0
+    if req_info["prefer_fast"] and row["is_fast"]:
+        bonus += 20.0
+    if req_info["needs_tools"] and row["is_tools"]:
+        bonus += 10.0
+
+    return (iq * IQ_WEIGHT) + bonus - penalty - latency_penalty
+
+
+async def get_ranked_candidates(req_info: dict) -> list[dict]:
+    db = await get_db()
+    try:
+        now = time.time()
+        cur = await db.execute(
+            """
+            SELECT m.*, p.name as provider_name, p.base_url, p.proxy_url,
+                   p.id as prov_id, p.cooldown_until
+            FROM models m
+            JOIN providers p ON p.id = m.provider_id
+            WHERE m.enabled = 1 AND m.archived = 0 AND p.enabled = 1
+              AND (p.cooldown_until IS NULL OR p.cooldown_until < ?)
+            """,
+            (now,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+
+        if not rows:
+            cur = await db.execute(
+                """
+                SELECT m.*, p.name as provider_name, p.base_url, p.proxy_url,
+                       p.id as prov_id, p.cooldown_until
+                FROM models m
+                JOIN providers p ON p.id = m.provider_id
+                WHERE m.enabled = 1 AND m.archived = 0 AND p.enabled = 1
+                ORDER BY p.cooldown_until ASC
+                """
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+    finally:
+        await db.close()
+
+    if not rows:
+        return []
+
+    if req_info["explicit_tag"] is None:
+        exact = [r for r in rows if r["model_id"].lower() == req_info["raw_model"].lower()]
+        if exact:
+            exact.sort(key=lambda r: compute_score(r, req_info), reverse=True)
+            return exact
+
+    candidates = rows
+
+    if req_info["needs_vision"]:
+        vis = [r for r in candidates if r["is_vision"] == 1]
+        if vis:
+            candidates = vis
+
+    if req_info.get("needs_audio_in"):
+        ain = [r for r in candidates if r.get("is_audio_in") == 1]
+        if ain:
+            candidates = ain
+
+    if req_info.get("needs_audio_out"):
+        aout = [r for r in candidates if r.get("is_audio_out") == 1]
+        if aout:
+            candidates = aout
+
+    if not req_info.get("needs_audio_in") and not req_info.get("needs_audio_out"):
+        non_pure_audio = [
+            r for r in candidates
+            if not any(k in r["model_id"].lower() for k in ["whisper", "tts", "transcribe", "kokoro", "orpheus", "playai"])
+        ]
+        if non_pure_audio:
+            candidates = non_pure_audio
+
+    if req_info["needs_tools"]:
+        tls = [r for r in candidates if r["is_tools"] == 1]
+        if tls:
+            candidates = tls
+
+    if req_info["explicit_tag"] == "coding":
+        cod = [r for r in candidates if r["is_coding"] == 1]
+        if cod:
+            candidates = cod
+
+    if req_info["explicit_tag"] == "fast":
+        fst = [r for r in candidates if r["is_fast"] == 1]
+        if fst:
+            candidates = fst
+
+    candidates.sort(key=lambda r: compute_score(r, req_info), reverse=True)
+    return candidates
+
+
+async def record_success(model_db_id: int, ttft_ms: float) -> None:
+    db = await get_db()
+    try:
+        cur = await db.execute("SELECT avg_ttft_ms, penalty FROM models WHERE id = ?", (model_db_id,))
+        row = await cur.fetchone()
+        if not row:
+            return
+        old_ttft = float(row["avg_ttft_ms"] or ttft_ms)
+        new_ttft = round((old_ttft * 0.7) + (ttft_ms * 0.3), 1)
+        if ttft_ms > 6000:
+            new_penalty = min(float(row["penalty"]) + PENALTY_ON_SLOW, 200.0)
+        else:
+            new_penalty = max(float(row["penalty"]) - 15.0, 0.0)
+
+        await db.execute(
+            """
+            UPDATE models
+            SET avg_ttft_ms = ?,
+                penalty = ?,
+                success_count = success_count + 1,
+                last_error = ''
+            WHERE id = ?
+            """,
+            (new_ttft, new_penalty, model_db_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def record_failure(model_db_id: int, error_msg: str) -> None:
+    db = await get_db()
+    try:
+        await db.execute(
+            """
+            UPDATE models
+            SET penalty = MIN(penalty + ?, 250.0),
+                error_count = error_count + 1,
+                last_error = ?
+            WHERE id = ?
+            """,
+            (PENALTY_ON_ERROR, error_msg[:180], model_db_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def decay_penalties_loop() -> None:
+    while True:
+        await asyncio.sleep(PENALTY_DECAY_INTERVAL_SEC)
+        try:
+            db = await get_db()
+            try:
+                await db.execute(
+                    "UPDATE models SET penalty = MAX(penalty - ?, 0.0) WHERE penalty > 0",
+                    (PENALTY_DECAY_STEP,),
+                )
+                await db.commit()
+            finally:
+                await db.close()
+        except Exception:
+            pass
+
+
+async def _do_upstream_request(
+    candidate: dict, 
+    body: dict, 
+    is_stream: bool, 
+    tag_label: str,
+    fallback_start: float
+) -> Response:
+    api_key = await get_next_api_key(candidate["prov_id"])
+    base_url = candidate["base_url"].rstrip("/")
+    proxy_url = candidate["proxy_url"] or ""
+
+    log_debug_to_file(f"INCOMING_REQUEST -> {candidate['provider_name']} / {candidate['model_id']}", body)
+
+    upstream_body = sanitize_body_for_upstream(body, candidate)
+    upstream_body["model"] = candidate["model_id"]
+
+    log_debug_to_file(f"UPSTREAM_SEND -> {candidate['provider_name']}", upstream_body)
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    client_kwargs = {
+        "timeout": httpx.Timeout(DEFAULT_TIMEOUT_SEC, connect=10.0, read=FIRST_TOKEN_TIMEOUT_SEC),
+        "follow_redirects": True,
+    }
+    if proxy_url.strip():
+        client_kwargs["proxy"] = proxy_url.strip()
+
+    start_ts = time.perf_counter()
+
+    if not is_stream:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(f"{base_url}/chat/completions", json=upstream_body, headers=headers)
+            ttft_ms = (time.perf_counter() - start_ts) * 1000.0
+
+            log_debug_to_file(f"UPSTREAM_RESPONSE <- {candidate['provider_name']} (HTTP {resp.status_code})", resp.text[:2000])
+
+            if resp.status_code == 200:
+                data = resp.json()
+                await record_success(candidate["id"], ttft_ms)
+                await log_event(tag_label, candidate["provider_name"], candidate["model_id"], ttft_ms, "OK")
+                return data
+            else:
+                if resp.status_code == 429:
+                    await set_provider_cooldown(candidate["prov_id"], PROVIDER_COOLDOWN_SEC)
+                err = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                await record_failure(candidate["id"], err)
+                await log_event(tag_label, candidate["provider_name"], candidate["model_id"], ttft_ms, "FALLBACK", err)
+                raise Exception(err)
+    else:
+        client = httpx.AsyncClient(**client_kwargs)
+        try:
+            req = client.build_request("POST", f"{base_url}/chat/completions", json=upstream_body, headers=headers)
+            resp = await client.send(req, stream=True)
+            ttft_ms = (time.perf_counter() - start_ts) * 1000.0
+
+            if resp.status_code != 200:
+                err_bytes = await resp.aread()
+                await resp.aclose()
+                await client.aclose()
+
+                log_debug_to_file(f"UPSTREAM_STREAM_ERR <- {candidate['provider_name']} (HTTP {resp.status_code})", err_bytes.decode('utf-8', 'ignore'))
+                
+                if resp.status_code == 429:
+                    await set_provider_cooldown(candidate["prov_id"], PROVIDER_COOLDOWN_SEC)
+                err = f"HTTP {resp.status_code}: {err_bytes.decode('utf-8', 'ignore')[:140]}"
+                await record_failure(candidate["id"], err)
+                await log_event(tag_label, candidate["provider_name"], candidate["model_id"], ttft_ms, "FALLBACK", err)
+                raise Exception(err)
+
+            log_debug_to_file(f"UPSTREAM_STREAM_OK <- {candidate['provider_name']}", "Stream started")
+            
+            byte_iter = resp.aiter_bytes()
+            first_chunk = await anext(byte_iter, None)
+            first_token_ms = (time.perf_counter() - start_ts) * 1000.0
+
+            if not first_chunk:
+                await resp.aclose()
+                await client.aclose()
+                err = "Пустой поток от провайдера"
+                await record_failure(candidate["id"], err)
+                await log_event(tag_label, candidate["provider_name"], candidate["model_id"], first_token_ms, "FALLBACK", err)
+                raise Exception(err)
+
+            await record_success(candidate["id"], first_token_ms)
+            await log_event(tag_label, candidate["provider_name"], candidate["model_id"], first_token_ms, "STREAM_OK")
+
+            async def stream_generator() -> AsyncGenerator[bytes, None]:
+                try:
+                    yield first_chunk
+                    async for chunk in byte_iter:
+                        yield chunk
+                finally:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+
+            return StreamingResponse(
+                stream_generator(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        except Exception as e:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+            raise e
+
+
+async def _run_fallback_loop(req_info: dict, body: dict, is_stream: bool, tag_label: str):
+    candidates = await get_ranked_candidates(req_info)
+    if not candidates:
+        raise HTTPException(status_code=503, detail="Нет доступных активных моделей в роутере.")
+
+    last_err = "Все модели вернули ошибку"
+    fallback_start = time.perf_counter()
+
+    for candidate in candidates:
+        if time.perf_counter() - fallback_start > MAX_FALLBACK_SECONDS:
+            last_err = f"Фолбэк прерван по таймауту ({MAX_FALLBACK_SECONDS}с). {last_err}"
+            break
+        try:
+            return await _do_upstream_request(candidate, body, is_stream, tag_label, fallback_start)
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    raise HTTPException(status_code=502, detail=f"Все кандидаты недоступны. {last_err}")
+
+
+async def handle_chat_completions(body: dict):
+    req_info = classify_request(body)
+    is_stream = bool(body.get("stream", False))
+
+    tag_label = req_info["explicit_tag"] or req_info["raw_model"]
+    if req_info["needs_vision"]: tag_label = "vision"
+    elif req_info["needs_audio_in"]: tag_label = "audio-in"
+    elif req_info["needs_audio_out"]: tag_label = "audio-out"
+    elif req_info["needs_tools"]: tag_label = "tools+coding"
+
+    result = await _run_fallback_loop(req_info, body, is_stream, tag_label)
+    if is_stream:
+        return result
+    return JSONResponse(content=result)
+
+
+async def handle_responses(body: dict):
+    messages = []
+    input_data = body.get("input")
+    if isinstance(input_data, str):
+        messages.append({"role": "user", "content": input_data})
+    elif isinstance(input_data, list):
+        for msg in input_data:
+            if isinstance(msg, dict):
+                role = msg.get("role", "user")
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    content = "\n".join(text_parts)
+
+                m = {"role": role, "content": content}
+
+                if "tool_calls" in msg:
+                    m["tool_calls"] = msg["tool_calls"]
+                if "tool_call_id" in msg:
+                    m["tool_call_id"] = msg["tool_call_id"]
+
+                messages.append(m)
+    elif "messages" in body:
+         messages = body["messages"]
+
+    if not messages:
+        messages = [{"role": "user", "content": str(input_data)}]
+
+    chat_body = {
+        "model": body.get("model", "auto"),
+        "messages": messages,
+        "stream": body.get("stream", False),
+        "max_tokens": body.get("max_output_tokens", body.get("max_tokens", 1024)),
+    }
+
+    if "tools" in body:
+        chat_tools = []
+        for tool in body["tools"]:
+            if isinstance(tool, dict) and tool.get("type") == "function":
+                chat_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": tool.get("name"),
+                        "description": tool.get("description", ""),
+                        "parameters": tool.get("parameters", {"type": "object", "properties": {}})
+                    }
+                })
+        if chat_tools:
+            chat_body["tools"] = chat_tools
+
+    if "tool_choice" in body: chat_body["tool_choice"] = body["tool_choice"]
+    if "temperature" in body: chat_body["temperature"] = body["temperature"]
+
+    req_info = classify_request(chat_body)
+    is_stream = bool(chat_body.get("stream", False))
+
+    tag_label = "responses"
+    if req_info["needs_vision"]: tag_label = "responses+vision"
+    elif req_info["needs_tools"]: tag_label = "responses+tools"
+
+    result = await _run_fallback_loop(req_info, chat_body, is_stream, tag_label)
+
+    if not is_stream:
+        content = ""
+        tool_calls_out = []
+
+        if "choices" in result and len(result["choices"]) > 0:
+            msg = result["choices"][0].get("message", {})
+            content = msg.get("content") or ""
+
+            if msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    tool_calls_out.append({
+                        "type": "function_call",
+                        "id": tc.get("id"),
+                        "name": tc["function"].get("name"),
+                        "arguments": tc["function"].get("arguments")
+                    })
+
+        output_items = []
+        if content:
+            output_items.append({
+                "type": "message",
+                "id": f"msg_{uuid.uuid4().hex[:12]}",
+                "role": "assistant",
+                "content": [{"type": "text", "text": content}]
+            })
+
+        if tool_calls_out:
+            output_items.extend(tool_calls_out)
+
+        return JSONResponse(content={
+            "id": f"resp_{uuid.uuid4().hex[:12]}",
+            "object": "response",
+            "created_at": int(time.time()),
+            "status": "completed",
+            "model": result.get("model", "auto"),
+            "output": output_items,
+            "usage": result.get("usage", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+        })
+
+    return result
+
+
+async def handle_audio_transcriptions(form_data: dict, file_bytes: bytes, filename: str, content_type: str):
+    req_info = classify_request({"model": form_data.get("model") or "audio-in", "messages": []})
+    req_info["needs_audio_in"] = True
+    candidates = await get_ranked_candidates(req_info)
+
+    if not candidates:
+        raise HTTPException(status_code=503, detail="Нет активных моделей с меткой Audio In")
+
+    last_err = "Ошибка транскрибации"
+
+    for candidate in candidates[:5]:
+        api_key = await get_next_api_key(candidate["prov_id"])
+        base_url = candidate["base_url"].rstrip("/")
+        proxy_url = candidate["proxy_url"] or ""
+
+        data_fields = {k: v for k, v in form_data.items() if k != "model"}
+        data_fields["model"] = candidate["model_id"]
+        files = {"file": (filename, file_bytes, content_type or "audio/mpeg")}
+        headers = {"Authorization": f"Bearer {api_key}"}
+
+        client_kwargs = {"timeout": DEFAULT_TIMEOUT_SEC, "follow_redirects": True}
+        if proxy_url.strip():
+            client_kwargs["proxy"] = proxy_url.strip()
+
+        start_ts = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.post(
+                    f"{base_url}/audio/transcriptions", data=data_fields, files=files, headers=headers
+                )
+                ttft_ms = (time.perf_counter() - start_ts) * 1000.0
+
+                if resp.status_code == 200:
+                    await record_success(candidate["id"], ttft_ms)
+                    await log_event("audio-in", candidate["provider_name"], candidate["model_id"], ttft_ms, "OK")
+                    return JSONResponse(content=resp.json())
+
+                if resp.status_code == 429:
+                    await set_provider_cooldown(candidate["prov_id"], PROVIDER_COOLDOWN_SEC)
+                last_err = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                await record_failure(candidate["id"], last_err)
+                await log_event("audio-in", candidate["provider_name"], candidate["model_id"], ttft_ms, "FALLBACK", last_err)
+        except Exception as e:
+            last_err = str(e)[:120]
+            await record_failure(candidate["id"], last_err)
+
+    raise HTTPException(status_code=502, detail=f"Audio In недоступен: {last_err}")
+
+
+async def handle_audio_speech(body: dict):
+    req_info = classify_request({"model": body.get("model") or "audio-out", "messages": []})
+    req_info["needs_audio_out"] = True
+    candidates = await get_ranked_candidates(req_info)
+
+    if not candidates:
+        raise HTTPException(status_code=503, detail="Нет активных моделей с меткой Audio Out")
+
+    last_err = "Ошибка генерации речи"
+
+    for candidate in candidates[:5]:
+        api_key = await get_next_api_key(candidate["prov_id"])
+        base_url = candidate["base_url"].rstrip("/")
+        proxy_url = candidate["proxy_url"] or ""
+
+        upstream_body = dict(body)
+        upstream_body["model"] = candidate["model_id"]
+
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+        client_kwargs = {"timeout": DEFAULT_TIMEOUT_SEC, "follow_redirects": True}
+        if proxy_url.strip():
+            client_kwargs["proxy"] = proxy_url.strip()
+
+        start_ts = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.post(f"{base_url}/audio/speech", json=upstream_body, headers=headers)
+                ttft_ms = (time.perf_counter() - start_ts) * 1000.0
+
+                if resp.status_code == 200:
+                    await record_success(candidate["id"], ttft_ms)
+                    await log_event("audio-out", candidate["provider_name"], candidate["model_id"], ttft_ms, "OK")
+                    return Response(content=resp.content, media_type=resp.headers.get("content-type", "audio/mpeg"))
+
+                if resp.status_code == 429:
+                    await set_provider_cooldown(candidate["prov_id"], PROVIDER_COOLDOWN_SEC)
+                last_err = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                await record_failure(candidate["id"], last_err)
+                await log_event("audio-out", candidate["provider_name"], candidate["model_id"], ttft_ms, "FALLBACK", last_err)
+        except Exception as e:
+            last_err = str(e)[:120]
+            await record_failure(candidate["id"], last_err)
+
+    raise HTTPException(status_code=502, detail=f"Audio Out недоступен: {last_err}")
