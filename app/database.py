@@ -15,6 +15,43 @@ async def get_db() -> aiosqlite.Connection:
 async def init_db() -> None:
     db = await get_db()
     try:
+        cursor = await db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='models'")
+        row = await cursor.fetchone()
+        if row and row["sql"] and "model_id TEXT UNIQUE" in row["sql"]:
+            await db.executescript(
+                """
+                CREATE TABLE models_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider_id INTEGER NOT NULL,
+                    model_id TEXT NOT NULL,
+                    is_vision INTEGER DEFAULT 0,
+                    is_coding INTEGER DEFAULT 0,
+                    is_tools INTEGER DEFAULT 0,
+                    is_fast INTEGER DEFAULT 0,
+                    is_audio_in INTEGER DEFAULT 0,
+                    is_audio_out INTEGER DEFAULT 0,
+                    is_orchestrator INTEGER DEFAULT 0,
+                    iq_score INTEGER DEFAULT 5,
+                    avg_ttft_ms REAL DEFAULT 1500.0,
+                    penalty REAL DEFAULT 0.0,
+                    success_count INTEGER DEFAULT 0,
+                    error_count INTEGER DEFAULT 0,
+                    last_error TEXT DEFAULT '',
+                    last_checked REAL DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    archived INTEGER DEFAULT 0,
+                    archive_reason TEXT DEFAULT '',
+                    max_input_tokens INTEGER DEFAULT 0,
+                    is_primary INTEGER DEFAULT 0,
+                    UNIQUE(provider_id, model_id),
+                    FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
+                );
+                INSERT INTO models_new SELECT * FROM models;
+                DROP TABLE models;
+                ALTER TABLE models_new RENAME TO models;
+                """
+            )
+
         await db.executescript(
             """
             CREATE TABLE IF NOT EXISTS providers (

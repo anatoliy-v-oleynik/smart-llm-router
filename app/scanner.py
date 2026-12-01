@@ -167,24 +167,19 @@ async def sync_provider_models(provider_id: int) -> dict:
 
             caps = infer_capabilities(item)
 
-            cur = await db.execute(
-                "SELECT id FROM models WHERE provider_id = ? AND model_id = ?",
-                (provider_id, model_id),
-            )
-            exists = await cur.fetchone()
-            if not exists:
+            max_input_tokens = 0
+            low_base = base_url.lower()
+            if "groq" in low_base:
+                max_input_tokens = 6500
+            elif "generativelanguage.googleapis.com" in low_base:
+                max_input_tokens = 250000
+            else:
                 max_input_tokens = 0
-                low_base = base_url.lower()
-                if "groq" in low_base:
-                    max_input_tokens = 6500
-                elif "generativelanguage.googleapis.com" in low_base:
-                    max_input_tokens = 250000
-                else:
-                    max_input_tokens = 0
 
-                await db.execute(
+            try:
+                cur = await db.execute(
                     """
-                    INSERT INTO models
+                    INSERT OR IGNORE INTO models
                     (provider_id, model_id, is_vision, is_coding, is_tools, is_fast, is_audio_in, is_audio_out, iq_score, max_input_tokens, enabled, archived, archive_reason)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
                     """,
@@ -201,8 +196,11 @@ async def sync_provider_models(provider_id: int) -> dict:
                         max_input_tokens,
                     ),
                 )
-                added += 1
-            else:
+                if cur.rowcount > 0:
+                    added += 1
+                else:
+                    updated += 1
+            except Exception:
                 updated += 1
 
         await db.commit()
