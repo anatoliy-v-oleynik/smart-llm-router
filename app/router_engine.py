@@ -503,7 +503,7 @@ async def handle_chat_completions(body: dict):
     requested_model = str(body.get("model", "")).lower()
     has_tools = bool(body.get("tools") or body.get("functions"))
     
-    if requested_model == "orchestrator" and not has_tools:
+    if requested_model == "orchestrator":
         last_user_text = ""
         messages = body.get("messages", [])
         for m in reversed(messages):
