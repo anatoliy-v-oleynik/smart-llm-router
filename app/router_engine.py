@@ -4,7 +4,7 @@ import os
 import time
 import uuid
 from datetime import datetime
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 import httpx
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
