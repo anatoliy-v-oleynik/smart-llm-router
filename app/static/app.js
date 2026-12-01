@@ -36,14 +36,17 @@ function renderModels() {
   const filter = document.getElementById('filter-tag').value;
   const provSelect = document.getElementById('filter-provider');
   const currentProv = provSelect ? provSelect.value : 'all';
+  const onlyAvailable = document.getElementById('only-available').checked;
+  const enabledProviderIds = new Set((state.providers || []).filter(p => p.enabled).map(p => String(p.id)));
+
   if (provSelect) {
+    const listProviders = onlyAvailable ? state.providers.filter(p => enabledProviderIds.has(String(p.id))) : state.providers;
     provSelect.innerHTML = `<option value="all">Все провайдеры</option>` +
-      state.providers.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
-    const exists = currentProv === 'all' || state.providers.some(p => String(p.id) === currentProv);
+      listProviders.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+    const exists = currentProv === 'all' || listProviders.some(p => String(p.id) === currentProv);
     provSelect.value = exists ? currentProv : 'all';
   }
   const selectedProv = provSelect ? provSelect.value : 'all';
-  const onlyAvailable = document.getElementById('only-available').checked;
 
   const archivedCount = state.models.filter(m => m.archived).length;
   document.getElementById('archive-counter').innerText =
@@ -57,7 +60,7 @@ function renderModels() {
 
   let filtered = state.models;
   if (onlyAvailable) {
-    filtered = filtered.filter(m => !m.archived);
+    filtered = filtered.filter(m => !m.archived && enabledProviderIds.has(String(m.provider_id)));
   }
   if (selectedProv !== 'all') {
     filtered = filtered.filter(m => String(m.provider_id) === selectedProv);
