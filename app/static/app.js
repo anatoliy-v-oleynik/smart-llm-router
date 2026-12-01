@@ -124,7 +124,7 @@ function renderModels() {
             <div>
               <div class="flex items-center gap-1.5">
                 <div class="font-medium text-white font-mono text-xs">${m.model_id}</div>
-                <button onclick="patchModel(${m.id}, {is_primary: m.is_primary ? 0 : 1})" title="Главная модель провайдера" class="text-sm leading-none transition ${m.is_primary ? 'text-amber-400' : 'text-slate-600 hover:text-amber-300'}">★</button>
+                <button onclick="patchModel(${m.id}, {is_primary: ${m.is_primary ? 0 : 1}})" title="Главная модель провайдера" style="color: ${m.is_primary ? '#fbbf24' : '#475569'}" class="text-sm leading-none transition hover:opacity-80">★</button>
               </div>
               <div class="text-xs text-slate-400">${m.provider_name}</div>
               ${isArchived && m.archive_reason
