@@ -38,11 +38,11 @@ def classify_probe_error(status_code: int, body_text: str) -> tuple[bool, str]:
     return False, f"Временный сбой HTTP {status_code}: {body_text[:100]}"
 
 
-def infer_capabilities(item: dict) -> dict:
+def infer_capabilities(item: dict, provider_name: str = "") -> dict:
     model_id = item.get("id", "") if isinstance(item, dict) else str(item)
     m = model_id.lower()
     desc = (item.get("description") or item.get("displayName") or "").lower() if isinstance(item, dict) else ""
-    text_blob = f"{m} {desc}"
+    text_blob = f"{m} {desc} {provider_name.lower()}"
 
     arch = (item.get("architecture") or {}) if isinstance(item, dict) else {}
     in_mods = [x.lower() for x in (arch.get("input_modalities") or [])]
@@ -97,6 +97,12 @@ def infer_capabilities(item: dict) -> dict:
     elif any(k in m for k in ["8b", "7b", "3b", "mini", "nano"]):
         iq = 4
 
+    max_input_tokens = 0
+    if "groq" in text_blob:
+        max_input_tokens = 6500 if any(k in m for k in ["70b", "qwen", "llama-3.3"]) else 12000
+    elif "gemini" in text_blob:
+        max_input_tokens = 250000
+
     return {
         "is_vision": is_vision,
         "is_coding": is_coding,
@@ -105,6 +111,7 @@ def infer_capabilities(item: dict) -> dict:
         "is_audio_in": is_audio_in,
         "is_audio_out": is_audio_out,
         "iq_score": iq,
+        "max_input_tokens": max_input_tokens,
     }
 
 
@@ -166,11 +173,20 @@ async def sync_provider_models(provider_id: int) -> dict:
             )
             exists = await cur.fetchone()
             if not exists:
+                max_input_tokens = 0
+                low_base = base_url.lower()
+                if "groq" in low_base:
+                    max_input_tokens = 6500
+                elif "generativelanguage.googleapis.com" in low_base:
+                    max_input_tokens = 250000
+                else:
+                    max_input_tokens = 0
+
                 await db.execute(
                     """
                     INSERT INTO models
-                    (provider_id, model_id, is_vision, is_coding, is_tools, is_fast, is_audio_in, is_audio_out, iq_score, enabled, archived, archive_reason)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
+                    (provider_id, model_id, is_vision, is_coding, is_tools, is_fast, is_audio_in, is_audio_out, iq_score, max_input_tokens, enabled, archived, archive_reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
                     """,
                     (
                         provider_id,
@@ -182,6 +198,7 @@ async def sync_provider_models(provider_id: int) -> dict:
                         caps["is_audio_in"],
                         caps["is_audio_out"],
                         caps["iq_score"],
+                        max_input_tokens,
                     ),
                 )
                 added += 1

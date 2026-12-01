@@ -31,6 +31,15 @@ function switchTab(tab) {
 function renderModels() {
   const tbody = document.getElementById('models-tbody');
   const filter = document.getElementById('filter-tag').value;
+  const provSelect = document.getElementById('filter-provider');
+  const currentProv = provSelect ? provSelect.value : 'all';
+  if (provSelect) {
+    provSelect.innerHTML = `<option value="all">Все провайдеры</option>` +
+      state.providers.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+    const exists = currentProv === 'all' || state.providers.some(p => String(p.id) === currentProv);
+    provSelect.value = exists ? currentProv : 'all';
+  }
+  const selectedProv = provSelect ? provSelect.value : 'all';
   const onlyAvailable = document.getElementById('only-available').checked;
 
   const archivedCount = state.models.filter(m => m.archived).length;
@@ -47,6 +56,9 @@ function renderModels() {
   if (onlyAvailable) {
     filtered = filtered.filter(m => !m.archived);
   }
+  if (selectedProv !== 'all') {
+    filtered = filtered.filter(m => String(m.provider_id) === selectedProv);
+  }
   if (filter === 'vision') filtered = filtered.filter(m => m.is_vision);
   if (filter === 'coding') filtered = filtered.filter(m => m.is_coding);
   if (filter === 'tools') filtered = filtered.filter(m => m.is_tools);
@@ -55,7 +67,7 @@ function renderModels() {
   if (filter === 'audio_out') filtered = filtered.filter(m => m.is_audio_out);
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-500">
+    tbody.innerHTML = `<tr><td colspan="9" class="p-6 text-center text-slate-500">
       Нет моделей по выбранному фильтру.
     </td></tr>`;
     return;
@@ -110,7 +122,10 @@ function renderModels() {
           <div class="flex items-center gap-2">
             <span class="w-2.5 h-2.5 rounded-full ${statusDot} shrink-0"></span>
             <div>
-              <div class="font-medium text-white font-mono text-xs">${m.model_id}</div>
+              <div class="flex items-center gap-1.5">
+                <div class="font-medium text-white font-mono text-xs">${m.model_id}</div>
+                <button onclick="patchModel(${m.id}, {is_primary: m.is_primary ? 0 : 1})" title="Главная модель провайдера" class="text-sm leading-none transition ${m.is_primary ? 'text-amber-400' : 'text-slate-600 hover:text-amber-300'}">★</button>
+              </div>
               <div class="text-xs text-slate-400">${m.provider_name}</div>
               ${isArchived && m.archive_reason
                 ? `<div class="text-[11px] text-rose-400 mt-0.5">Причина архива: ${m.archive_reason}</div>`
@@ -131,6 +146,7 @@ function renderModels() {
             ${tagBtn('is_audio_out', 'Audio Out', m.is_audio_out, true)}
           </div>
         </td>
+        <td class="p-3"><input type="number" min="0" step="500" value="${m.max_input_tokens || 0}" onchange="patchModel(${m.id}, {max_input_tokens: parseInt(this.value) || 0})" title="0 = без лимита" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200" /></td>
         <td class="p-3">
           <div class="flex items-center gap-1.5">
             <input type="range" min="1" max="10" value="${m.iq_score}"

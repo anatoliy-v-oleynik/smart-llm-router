@@ -50,6 +50,8 @@ async def init_db() -> None:
                 enabled INTEGER DEFAULT 1,
                 archived INTEGER DEFAULT 0,
                 archive_reason TEXT DEFAULT '',
+                max_input_tokens INTEGER DEFAULT 0,
+                is_primary INTEGER DEFAULT 0,
                 UNIQUE(provider_id, model_id),
                 FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
             );
@@ -74,6 +76,8 @@ async def init_db() -> None:
             "ALTER TABLE models ADD COLUMN is_audio_in INTEGER DEFAULT 0",
             "ALTER TABLE models ADD COLUMN is_audio_out INTEGER DEFAULT 0",
             "ALTER TABLE providers ADD COLUMN cooldown_until REAL DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN max_input_tokens INTEGER DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN is_primary INTEGER DEFAULT 0",
         ]:
             try:
                 await db.execute(col_sql)

@@ -1,3 +1,6 @@
+import json
+
+
 def classify_request(body: dict) -> dict:
     """
     Определяет профиль запроса без вызова LLM:
@@ -76,6 +79,9 @@ def classify_request(body: dict) -> dict:
         and total_chars < 400
     )
 
+    body_json_str = json.dumps(body, ensure_ascii=False)
+    estimated_tokens = len(body_json_str) // 3
+
     return {
         "raw_model": raw_model,
         "explicit_tag": explicit_tag,
@@ -85,4 +91,5 @@ def classify_request(body: dict) -> dict:
         "needs_tools": needs_tools,
         "needs_coding": needs_coding,
         "prefer_fast": prefer_fast,
+        "estimated_tokens": estimated_tokens,
     }

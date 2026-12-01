@@ -90,6 +90,8 @@ class ModelPatch(BaseModel):
     penalty: Optional[float] = None
     archived: Optional[int] = None
     archive_reason: Optional[str] = None
+    max_input_tokens: Optional[int] = None
+    is_primary: Optional[int] = None
 
 
 class ManualModelCreate(BaseModel):
@@ -309,11 +311,18 @@ async def patch_model(model_id: int, patch: ModelPatch):
     updates = {k: v for k, v in patch.model_dump().items() if v is not None}
     if not updates:
         return {"ok": True}
-    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-    values = list(updates.values()) + [model_id]
 
     db = await get_db()
     try:
+        if updates.get("is_primary") == 1:
+            cur = await db.execute("SELECT provider_id FROM models WHERE id = ?", (model_id,))
+            row = await cur.fetchone()
+            if row:
+                provider_id = row["provider_id"]
+                await db.execute("UPDATE models SET is_primary = 0 WHERE provider_id = ?", (provider_id,))
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        values = list(updates.values()) + [model_id]
         await db.execute(f"UPDATE models SET {set_clause} WHERE id = ?", values)
         await db.commit()
     finally:

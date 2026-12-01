@@ -80,6 +80,11 @@
           </button>
 
           <div class="flex items-center gap-2">
+            <span>Провайдер:</span>
+            <select id="filter-provider" onchange="renderModels()" class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200"><option value="all">Все провайдеры</option></select>
+          </div>
+
+          <div class="flex items-center gap-2">
             <span>Фильтр:</span>
             <select id="filter-tag" onchange="renderModels()" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-white">
               <option value="all">Все модели</option>
@@ -101,6 +106,7 @@
               <th class="p-3">Вкл</th>
               <th class="p-3">Провайдер / Модель</th>
               <th class="p-3">Метки (клик для смены)</th>
+              <th class="p-3">Лимит (ток.)</th>
               <th class="p-3">Ум (IQ)</th>
               <th class="p-3">Скорость (TTFT)</th>
               <th class="p-3">Штраф</th>

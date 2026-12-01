@@ -128,6 +128,13 @@ def sanitize_body_for_upstream(body: dict, candidate: dict) -> dict:
         else:
             out["messages"] = fixed_messages
 
+    if candidate.get("max_input_tokens", 0) > 0 and "messages" in out and isinstance(out["messages"], list):
+        if len(out["messages"]) > 10:
+            tool_indices = [i for i, m in enumerate(out["messages"]) if m.get("role") == "tool"]
+            if len(tool_indices) > 2:
+                for i in tool_indices[:-2]:
+                    out["messages"][i]["content"] = "[Результат инструмента скрыт для экономии лимита]"
+
     # 4. Специфичный фикс для Gemini
     if "gemini" in provider_name and "tools" in out:
         valid_tools = []
@@ -156,6 +163,8 @@ def compute_score(row: dict, req_info: dict) -> float:
         bonus += 20.0
     if req_info["needs_tools"] and row["is_tools"]:
         bonus += 10.0
+    if row.get("is_primary") == 1:
+        bonus += 25.0
 
     return (iq * IQ_WEIGHT) + bonus - penalty - latency_penalty
 
@@ -240,6 +249,15 @@ async def get_ranked_candidates(req_info: dict) -> list[dict]:
         fst = [r for r in candidates if r["is_fast"] == 1]
         if fst:
             candidates = fst
+
+    est = req_info.get("estimated_tokens", 0)
+    if est > 0:
+        filtered = [
+            r for r in candidates
+            if r.get("max_input_tokens", 0) == 0 or est <= r.get("max_input_tokens", 0)
+        ]
+        if filtered:
+            candidates = filtered
 
     candidates.sort(key=lambda r: compute_score(r, req_info), reverse=True)
     return candidates
