@@ -47,6 +47,25 @@ def log_debug_to_file(stage: str, data: any):
         print(f"Ошибка записи лога: {e}")
 
 
+def _clean_schema_for_gemini(obj):
+    """Рекурсивно очищает схему параметров для Gemini (удаляет strict, $schema, additionalProperties, default, examples, обрабатывает list type)."""
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            if k in ("strict", "$schema", "additionalProperties", "default", "examples"):
+                continue
+            if k == "type" and isinstance(v, list):
+                non_nulls = [t for t in v if t != "null"]
+                cleaned[k] = non_nulls[0] if non_nulls else "string"
+            else:
+                cleaned[k] = _clean_schema_for_gemini(v)
+        return cleaned
+    elif isinstance(obj, list):
+        return [_clean_schema_for_gemini(item) for item in obj]
+    else:
+        return obj
+
+
 def sanitize_body_for_upstream(body: dict, candidate: dict) -> dict:
     """
     Адаптирует тело запроса под особенности конкретного провайдера.
