@@ -145,7 +145,15 @@
     </section>
 
     <!-- Вкладка 3: Логи -->
-    <section id="view-logs" class="hidden">
+    <section id="view-logs" class="hidden space-y-4">
+      <div class="card p-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+        <div>
+          <span class="font-bold text-white">История запросов и переключений роутера</span>
+        </div>
+        <div>
+          <button onclick="clearLogs()" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-950/60 text-rose-300 border border-rose-800/60 hover:bg-rose-900/60 transition">Очистить лог</button>
+        </div>
+      </div>
       <div class="card overflow-x-auto">
         <table class="w-full text-left border-collapse text-xs">
           <thead>

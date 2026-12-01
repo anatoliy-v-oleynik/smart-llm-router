@@ -569,6 +569,11 @@ async function deleteMemoryNode(id) {
   }
 }
 
+async function clearLogs() {
+  await fetch('/api/logs', { method: 'DELETE' });
+  await fetchState();
+}
+
 fetchState();
 loadMemoryGraph();
 setInterval(fetchState, 4000);

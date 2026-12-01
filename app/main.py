@@ -191,6 +191,18 @@ async def audio_speech(body: dict):
     return await handle_audio_speech(body)
 
 
+@app.delete("/api/logs")
+@app.post("/api/logs/clear")
+async def clear_logs_endpoint():
+    db = await get_db()
+    try:
+        await db.execute("DELETE FROM request_logs")
+        await db.commit()
+    finally:
+        await db.close()
+    return {"status": "ok"}
+
+
 # --- Внутреннее API для управления из GUI ---
 
 
