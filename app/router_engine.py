@@ -24,7 +24,7 @@ from app.config import (
     TTFT_PENALTY_DIVISOR,
 )
 from app.database import get_db, get_next_api_key, log_event, set_provider_cooldown
-from app.orchestrator import tpm_tracker, plan_and_update_memory
+from app.orchestrator import tpm_tracker, plan_and_update_memory, get_active_prompt, record_prompt_stat
 
 
 def log_debug_to_file(stage: str, data: any):
@@ -282,6 +282,7 @@ async def get_ranked_candidates(req_info: dict) -> list[dict]:
     candidates.sort(
         key=lambda r: (
             tpm_tracker.has_budget(r["id"], r.get("max_input_tokens", 0), est),
+            1 if (req_info.get("explicit_tag") == "chat" and r.get("is_fast") == 1) else 0,
             compute_score(r, req_info)
         ),
         reverse=True,
@@ -503,52 +504,139 @@ async def handle_chat_completions(body: dict):
     requested_model = str(body.get("model", "")).lower()
     has_tools = bool(body.get("tools") or body.get("functions"))
     
-    if requested_model == "orchestrator":
-        last_user_text = ""
-        messages = body.get("messages", [])
-        for m in reversed(messages):
-            if isinstance(m, dict) and m.get("role") == "user":
-                content = m.get("content", "")
-                if isinstance(content, str):
-                    last_user_text = content
-                elif isinstance(content, list):
-                    text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
-                    last_user_text = "\n".join(text_parts)
+    has_images_or_audio = req_info.get("needs_vision", False) or req_info.get("needs_audio_in", False) or req_info.get("needs_audio_out", False)
+    if not has_images_or_audio:
+        for m in body.get("messages", []):
+            content = m.get("content")
+            if isinstance(content, list):
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") in ("image_url", "image", "audio", "input_audio"):
+                        has_images_or_audio = True
+                        break
+            if has_images_or_audio:
                 break
-                
-        async def internal_call_fn(candidate: dict, plan_messages: list):
+
+    last_user_text = ""
+    messages = body.get("messages", [])
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            content = m.get("content", "")
+            if isinstance(content, str):
+                last_user_text = content
+            elif isinstance(content, list):
+                text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                last_user_text = "\n".join(text_parts)
+            break
+
+    async def internal_call_fn(candidate: dict, plan_messages: list):
+        return await _do_upstream_request(
+            candidate, 
+            {
+                "model": candidate["model_id"], 
+                "messages": plan_messages, 
+                "stream": False, 
+                "max_tokens": 1024
+            }, 
+            False, 
+            "orchestrator", 
+            time.perf_counter()
+        )
+
+    is_chat_mode = (requested_model == "chat" or req_info.get("explicit_tag") == "chat")
+    via_chat = False
+
+    if is_chat_mode and not has_tools and not has_images_or_audio:
+        chat_prompt = await get_active_prompt("chat")
+        if chat_prompt and chat_prompt.get("system_prompt") and last_user_text.strip():
+            chat_messages = []
+            if chat_prompt.get("system_prompt"):
+                chat_messages.append({"role": "system", "content": chat_prompt["system_prompt"]})
+            non_sys_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+            chat_messages.extend(non_sys_msgs[-4:])
+
             sub_body = {
-                "model": candidate["model_id"],
-                "messages": plan_messages,
+                "model": "fast",
+                "messages": chat_messages,
                 "stream": False,
                 "max_tokens": 1024
             }
             sub_req = classify_request(sub_body)
-            return await _do_upstream_request(candidate, sub_body, False, "orchestrator", time.perf_counter(), req_info=sub_req)
+            sub_req["explicit_tag"] = "fast"
             
+            try:
+                chat_resp = await _run_fallback_loop(sub_req, sub_body, False, "chat_prompt")
+                resp_text = ""
+                if isinstance(chat_resp, dict) and "choices" in chat_resp and chat_resp["choices"]:
+                    msg_obj = chat_resp["choices"][0].get("message", {})
+                    resp_text = msg_obj.get("content", "") or ""
+                
+                resp_text_stripped = resp_text.strip()
+                if resp_text_stripped.lower().startswith("delegate_to_orchestrator:"):
+                    await record_prompt_stat(chat_prompt["id"], True)
+                    delegated_task = resp_text_stripped[len("delegate_to_orchestrator:"):].strip()
+                    if not delegated_task:
+                        delegated_task = last_user_text
+                    last_user_text = delegated_task
+                    via_chat = True
+                else:
+                    await record_prompt_stat(chat_prompt["id"], True)
+                    is_stream = bool(body.get("stream", False))
+                    if is_stream:
+                        async def sse_gen():
+                            chunk_data = {
+                                "id": f"chat_{uuid.uuid4().hex[:12]}",
+                                "object": "chat.completion.chunk",
+                                "created": int(time.time()),
+                                "model": chat_resp.get("model", "chat"),
+                                "choices": [{"index": 0, "delta": {"content": resp_text}, "finish_reason": "stop"}]
+                            }
+                            yield f"data: {json.dumps(chunk_data, ensure_ascii=False)}\n\n".encode("utf-8")
+                            yield b"data: [DONE]\n\n"
+                        return StreamingResponse(
+                            sse_gen(),
+                            media_type="text/event-stream",
+                            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+                        )
+                    else:
+                        return JSONResponse(content=chat_resp)
+            except Exception as e:
+                pass
+
+    if requested_model == "orchestrator" or via_chat:
         plan = await plan_and_update_memory(last_user_text, internal_call_fn)
         
-        req_info["task_type"] = plan.get("target_role", "auto")
-        target_role = plan.get("target_role", "auto")
-        if target_role in ("coding", "fast", "vision", "tools", "audio-in", "audio-out"):
-            req_info["explicit_tag"] = target_role
-        elif target_role == "auto":
-            req_info["explicit_tag"] = "auto"
-            
+        target_role = plan.get("target_role", "chat")
+        req_info["explicit_tag"] = target_role if target_role in ("coding", "fast", "vision", "tools", "audio-in", "audio-out", "chat") else "chat"
+        
         clean_instr = plan.get("clean_instruction")
         if clean_instr and "messages" in body and isinstance(body["messages"], list):
-            for m in reversed(body["messages"]):
-                if isinstance(m, dict) and m.get("role") == "user":
-                    if isinstance(m.get("content"), str):
-                        m["content"] = clean_instr
-                    elif isinstance(m.get("content"), list):
-                        for p in m["content"]:
-                            if isinstance(p, dict) and p.get("type") == "text":
-                                p["text"] = clean_instr
-                                break
+            compressed_messages = []
+            orig_messages = body.get("messages", [])
+            
+            first_system = None
+            for m in orig_messages:
+                if isinstance(m, dict) and m.get("role") == "system":
+                    first_system = m
                     break
+            if first_system:
+                compressed_messages.append(first_system)
+                
+            compressed_messages.append({"role": "user", "content": clean_instr})
+            
+            tail_messages = []
+            for m in reversed(orig_messages):
+                if isinstance(m, dict):
+                    role = m.get("role")
+                    if role == "tool" or (role == "assistant" and m.get("tool_calls")):
+                        tail_messages.insert(0, m)
+                    else:
+                        break
+            if tail_messages:
+                compressed_messages.extend(tail_messages[-4:])
+                
+            body["messages"] = compressed_messages
             req_info = classify_request(body)
-            req_info["task_type"] = target_role
+            req_info["explicit_tag"] = target_role if target_role in ("coding", "fast", "vision", "tools", "audio-in", "audio-out", "chat") else "chat"
 
     is_stream = bool(body.get("stream", False))
 
