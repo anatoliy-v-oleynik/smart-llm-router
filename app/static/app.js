@@ -1,4 +1,4 @@
-let state = { providers: [], models: [], logs: [] };
+let state = { providers: [], models: [], logs: [], prompts: [] };
 let currentTab = 'board';
 
 async function fetchState() {
@@ -9,6 +9,7 @@ async function fetchState() {
     renderModels();
     renderProviders();
     renderLogs();
+    renderPrompts();
   } catch (e) {
     console.error('Ошибка обновления состояния:', e);
   }
@@ -16,17 +17,23 @@ async function fetchState() {
 
 function switchTab(tab) {
   currentTab = tab;
-  ['board', 'providers', 'logs', 'memory'].forEach(t => {
-    document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
+  ['board', 'providers', 'logs', 'memory', 'prompts'].forEach(t => {
+    const viewEl = document.getElementById(`view-${t}`);
+    if (viewEl) viewEl.classList.toggle('hidden', t !== tab);
     const btn = document.getElementById(`tab-${t}`);
-    if (t === tab) {
-      btn.className = 'px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-white';
-    } else {
-      btn.className = 'px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white';
+    if (btn) {
+      if (t === tab) {
+        btn.className = 'px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-white';
+      } else {
+        btn.className = 'px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white';
+      }
     }
   });
   if (tab === 'memory') {
     loadMemoryGraph();
+  }
+  if (tab === 'prompts') {
+    renderPrompts();
   }
   fetchState();
 }
@@ -144,7 +151,7 @@ function renderModels() {
           </div>
         </td>
         <td class="p-3">
-          <div class="flex flex-wrap gap-1">
+          <div class="flex flex-wrap items-center gap-1">
             ${tagBtn('is_vision', 'Vision', m.is_vision)}
             ${tagBtn('is_coding', 'Coding', m.is_coding)}
             ${tagBtn('is_tools', 'Tools', m.is_tools)}
@@ -152,6 +159,14 @@ function renderModels() {
             ${tagBtn('is_audio_in', 'Audio In', m.is_audio_in, true)}
             ${tagBtn('is_audio_out', 'Audio Out', m.is_audio_out, true)}
             <button onclick="patchModel(${m.id}, {is_orchestrator: ${m.is_orchestrator ? 0 : 1}})" class="px-1.5 py-0.5 rounded text-[10px] font-medium border transition ${m.is_orchestrator ? 'bg-purple-600/30 text-purple-300 border-purple-500/60' : 'bg-slate-900 text-slate-500 border-slate-800 hover:border-slate-700'}">Orchestrator</button>
+            ${m.is_orchestrator ? `
+              <select onchange="patchModel(${m.id}, {prompt_id: this.value ? parseInt(this.value) : null})" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200">
+                <option value="">Авто-промпт</option>
+                ${(state.prompts || []).filter(p => p.role_tag === 'orchestrator' && p.is_active).map(p => `
+                  <option value="${p.id}" ${m.prompt_id === p.id ? 'selected' : ''}>${p.name}</option>
+                `).join('')}
+              </select>
+            ` : ''}
           </div>
         </td>
         <td class="p-3"><input type="number" min="0" step="500" value="${m.max_input_tokens || 0}" onchange="patchModel(${m.id}, {max_input_tokens: parseInt(this.value) || 0})" title="0 = без лимита" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200" /></td>
@@ -176,6 +191,7 @@ function renderModels() {
 
 function renderProviders() {
   const container = document.getElementById('providers-list');
+  if (!container) return;
   if (!state.providers.length) {
     container.innerHTML = `<div class="card p-6 text-slate-500 text-sm">Провайдеры ещё не добавлены.</div>`;
     return;
@@ -234,6 +250,7 @@ function renderProviders() {
 
 function renderLogs() {
   const tbody = document.getElementById('logs-tbody');
+  if (!tbody) return;
   if (!state.logs.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-500">Запросов пока не было.</td></tr>`;
     return;
@@ -251,6 +268,63 @@ function renderLogs() {
         <td class="p-3 font-bold ${ok ? 'text-emerald-400' : 'text-amber-400'}">${l.status}</td>
         <td class="p-3 text-slate-400 truncate max-w-xs">${l.details || '—'}</td>
       </tr>
+    `;
+  }).join('');
+}
+
+function renderPrompts() {
+  const container = document.getElementById('prompts-list');
+  if (!container) return;
+  if (!state.prompts || !state.prompts.length) {
+    container.innerHTML = `<div class="card p-6 text-slate-500 text-sm col-span-full">Промпты ещё не добавлены.</div>`;
+    return;
+  }
+
+  container.innerHTML = state.prompts.map(p => {
+    const boundModels = (state.models || []).filter(m => m.prompt_id === p.id);
+    const roleClass = p.role_tag === 'orchestrator' ? 'bg-purple-900/40 text-purple-300 border-purple-500/60' : 'bg-sky-900/40 text-sky-300 border-sky-500/60';
+
+    return `
+      <div class="card p-4 space-y-3 flex flex-col justify-between">
+        <div class="space-y-2">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h3 onclick="openPromptModal(${p.id})" class="font-bold text-white hover:text-indigo-400 cursor-pointer transition text-base">${p.name}</h3>
+              <div class="flex items-center gap-2 mt-1 flex-wrap">
+                <span class="text-[10px] px-2 py-0.5 rounded border ${roleClass}">${p.role_tag}</span>
+                <span class="text-xs font-mono text-slate-400">v${p.version}</span>
+                <span class="text-xs text-slate-400">Успехов: ${p.success_count} | Ошибок: ${p.fail_count}</span>
+              </div>
+            </div>
+            <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer shrink-0">
+              <input type="checkbox" ${p.is_active ? 'checked' : ''} onchange="togglePromptActive(${p.id}, this.checked)" />
+              Активен
+            </label>
+          </div>
+
+          <div class="text-xs text-slate-300 font-mono bg-slate-900/80 p-2 rounded border border-slate-800 line-clamp-2">
+            ${p.prompt_text}
+          </div>
+
+          ${boundModels.length > 0 ? `
+            <div class="text-xs text-slate-400">
+              <span class="text-slate-500">Привязанные модели:</span>
+              <div class="flex flex-wrap gap-1 mt-1">
+                ${boundModels.map(m => `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 text-[10px] font-mono">${m.model_id}</span>`).join('')}
+              </div>
+            </div>
+          ` : '<div class="text-xs text-slate-500">Нет привязанных моделей</div>'}
+        </div>
+
+        <div class="flex items-center gap-2 pt-2 border-t border-slate-800">
+          <button onclick="openPromptModal(${p.id})" class="px-2.5 py-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition">
+            Открыть / Изменить
+          </button>
+          <button onclick="deletePrompt(${p.id})" class="px-2.5 py-1.5 text-xs rounded bg-rose-900/50 hover:bg-rose-600 text-rose-200 transition ml-auto">
+            Удалить
+          </button>
+        </div>
+      </div>
     `;
   }).join('');
 }
@@ -284,6 +358,187 @@ function editProvider(id) {
 function closeProviderModal() {
   document.getElementById('provider-modal').classList.add('hidden');
   document.getElementById('provider-modal').classList.remove('flex');
+}
+
+function openPromptModal(id = null) {
+  const modal = document.getElementById('prompt-modal');
+  if (!modal) return;
+  
+  const idEl = document.getElementById('prompt-edit-id');
+  const nameEl = document.getElementById('prompt-edit-name');
+  const roleEl = document.getElementById('prompt-edit-role');
+  const textEl = document.getElementById('prompt-edit-text');
+  const evolveInputEl = document.getElementById('prompt-edit-evolve');
+  const boundModelsEl = document.getElementById('prompt-bound-models');
+  const evolveReasonEl = document.getElementById('prompt-evolve-reason');
+  const evolveBtn = document.getElementById('btn-evolve-prompt');
+  const rollbackBtn = document.getElementById('btn-rollback-prompt');
+  const modalTitle = document.getElementById('prompt-modal-title');
+
+  if (id) {
+    const p = (state.prompts || []).find(x => x.id === id);
+    if (!p) return;
+    if (modalTitle) modalTitle.innerText = `Редактировать промпт #${p.id} (v${p.version})`;
+    if (idEl) idEl.value = p.id;
+    if (nameEl) nameEl.value = p.name || '';
+    if (roleEl) roleEl.value = p.role_tag || 'chat';
+    if (textEl) textEl.value = p.prompt_text || '';
+    if (evolveInputEl) evolveInputEl.value = '';
+
+    const boundModels = (state.models || []).filter(m => m.prompt_id === p.id);
+    if (boundModelsEl) {
+      boundModelsEl.innerHTML = boundModels.length
+        ? boundModels.map(m => `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 text-xs font-mono">${m.model_id}</span>`).join('')
+        : '<span class="text-slate-500 text-xs">Нет привязанных моделей</span>';
+    }
+
+    if (evolveReasonEl) {
+      evolveReasonEl.innerText = p.last_evolved_reason ? `Причина последней эволюции: ${p.last_evolved_reason}` : '';
+      evolveReasonEl.classList.toggle('hidden', !p.last_evolved_reason);
+    }
+
+    if (evolveBtn) evolveBtn.classList.remove('hidden');
+    if (rollbackBtn) {
+      if (p.prev_prompt) {
+        rollbackBtn.classList.remove('hidden');
+      } else {
+        rollbackBtn.classList.add('hidden');
+      }
+    }
+  } else {
+    if (modalTitle) modalTitle.innerText = 'Создать новый промпт';
+    if (idEl) idEl.value = '';
+    if (nameEl) nameEl.value = '';
+    if (roleEl) roleEl.value = 'chat';
+    if (textEl) textEl.value = '';
+    if (evolveInputEl) evolveInputEl.value = '';
+    if (boundModelsEl) boundModelsEl.innerHTML = '<span class="text-slate-500 text-xs">Новый промпт еще не создан</span>';
+    if (evolveReasonEl) {
+      evolveReasonEl.innerText = '';
+      evolveReasonEl.classList.add('hidden');
+    }
+    if (evolveBtn) evolveBtn.classList.add('hidden');
+    if (rollbackBtn) rollbackBtn.classList.add('hidden');
+  }
+
+  modal.classList.remove('hidden');
+  modal.classList.add('flex');
+}
+
+function closePromptModal() {
+  const modal = document.getElementById('prompt-modal');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  modal.classList.remove('flex');
+}
+
+async function savePrompt() {
+  const idEl = document.getElementById('prompt-edit-id');
+  const id = idEl ? idEl.value : '';
+  const payload = {
+    name: document.getElementById('prompt-edit-name').value.trim(),
+    role_tag: document.getElementById('prompt-edit-role').value,
+    prompt_text: document.getElementById('prompt-edit-text').value,
+  };
+
+  if (!payload.name || !payload.prompt_text) {
+    alert('Название и текст промпта обязательны');
+    return;
+  }
+
+  try {
+    const url = id ? `/api/prompts/${id}` : '/api/prompts';
+    const method = id ? 'PATCH' : 'POST';
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || 'Ошибка сохранения промпта');
+    } else {
+      closePromptModal();
+      await fetchState();
+    }
+  } catch (e) {
+    alert('Сетевая ошибка при сохранении промпта: ' + e.message);
+  }
+}
+
+async function evolvePromptUI() {
+  const idEl = document.getElementById('prompt-edit-id');
+  const id = idEl ? idEl.value : '';
+  if (!id) return;
+  const evolveInputEl = document.getElementById('prompt-edit-evolve');
+  const reason = evolveInputEl ? evolveInputEl.value.trim() : '';
+
+  try {
+    const res = await fetch(`/api/prompts/${id}/evolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert('Ошибка эволюции: ' + (data.detail || res.status));
+    } else {
+      alert(`Успешно! Новая версия v${data.version || ''}`);
+      await fetchState();
+      openPromptModal(parseInt(id));
+    }
+  } catch (e) {
+    alert('Сетевая ошибка при эволюции: ' + e.message);
+  }
+}
+
+async function rollbackPromptUI() {
+  const idEl = document.getElementById('prompt-edit-id');
+  const id = idEl ? idEl.value : '';
+  if (!id) return;
+  if (!confirm('Откатить промпт к предыдущей версии?')) return;
+
+  try {
+    const res = await fetch(`/api/prompts/${id}/rollback`, {
+      method: 'POST',
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert('Ошибка отката: ' + (data.detail || res.status));
+    } else {
+      alert('Промпт откачен!');
+      await fetchState();
+      openPromptModal(parseInt(id));
+    }
+  } catch (e) {
+    alert('Сетевая ошибка при откате: ' + e.message);
+  }
+}
+
+async function deletePrompt(id) {
+  if (!confirm('Удалить этот промпт?')) return;
+  try {
+    const res = await fetch(`/api/prompts/${id}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert('Ошибка удаления: ' + (data.detail || res.status));
+    }
+    await fetchState();
+  } catch (e) {
+    alert('Сетевая ошибка при удалении: ' + e.message);
+  }
+}
+
+async function togglePromptActive(id, isActive) {
+  try {
+    await fetch(`/api/prompts/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_active: isActive ? 1 : 0 }),
+    });
+  } finally {
+    await fetchState();
+  }
 }
 
 function applyPreset(name, url, onlyFree) {
@@ -582,4 +837,5 @@ async function clearLogs() {
 
 fetchState();
 loadMemoryGraph();
+renderPrompts();
 setInterval(fetchState, 4000);
