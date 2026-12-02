@@ -10,7 +10,7 @@ def classify_request(body: dict) -> dict:
     - needs_audio_out: требуется ли голосовой ответ / TTS
     - needs_tools: переданы ли MCP-инструменты
     """
-    raw_model = (body.get("model") or "auto").strip()
+    raw_model = (body.get("model") or "chat").strip()
     low_model = raw_model.lower()
     messages = body.get("messages") or []
     has_tools = bool(body.get("tools") or body.get("functions"))
@@ -43,15 +43,15 @@ def classify_request(body: dict) -> dict:
     full_text = "\n".join(combined_text).lower()
 
     explicit_tag = None
-    if low_model in ("auto", "smart", "default"):
-        explicit_tag = "auto"
+    if low_model in ("chat", "default", "smart"):
+        explicit_tag = "chat"
     elif low_model in ("vision", "tag-vision"):
         explicit_tag = "vision"
     elif low_model in ("coding", "code", "tag-coding"):
         explicit_tag = "coding"
     elif low_model in ("tools", "agent", "mcp"):
         explicit_tag = "tools"
-    elif low_model in ("fast", "chat", "lite"):
+    elif low_model in ("fast", "lite"):
         explicit_tag = "fast"
     elif low_model in ("audio-in", "stt", "whisper", "transcribe"):
         explicit_tag = "audio-in"
@@ -70,7 +70,7 @@ def classify_request(body: dict) -> dict:
         not needs_vision and not needs_audio_in and not needs_audio_out and (needs_tools or looks_like_code)
     )
     prefer_fast = (explicit_tag == "fast") or (
-        explicit_tag == "auto"
+        explicit_tag == "chat"
         and not needs_vision
         and not needs_audio_in
         and not needs_audio_out
