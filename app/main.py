@@ -513,7 +513,7 @@ async def api_probe_all():
             """
             SELECT m.id FROM models m
             JOIN providers p ON p.id = m.provider_id
-            WHERE m.enabled = 1 AND p.enabled = 1
+            WHERE m.enabled = 1 AND m.archived = 0 AND p.enabled = 1
             """
         )
         ids = [r["id"] for r in await cur.fetchall()]
