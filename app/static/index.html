@@ -53,6 +53,7 @@
         Лог переключений
       </button>
       <button id="tab-memory" onclick="switchTab('memory')" class="tab-btn px-4 py-2 text-xs font-medium text-slate-400 hover:text-white border-b-2 border-transparent transition">Граф памяти</button>
+      <button id="tab-prompts" onclick="switchTab('prompts')" class="px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-white">База промптов</button>
     </div>
 
     <!-- Вкладка 1: Живой рейтинг -->
@@ -60,7 +61,7 @@
       <div class="card p-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
         <div>
           Виртуальные имена для <b>dsh</b>:
-          <code class="px-1.5 py-0.5 bg-slate-800 text-emerald-300 rounded">auto</code>
+          <code class="px-1.5 py-0.5 bg-slate-800 text-emerald-300 rounded">chat</code>
           <code class="px-1.5 py-0.5 bg-slate-800 text-sky-300 rounded">coding</code>
           <code class="px-1.5 py-0.5 bg-slate-800 text-purple-300 rounded">vision</code>
           <code class="px-1.5 py-0.5 bg-slate-800 text-amber-300 rounded">tools</code>
@@ -173,6 +174,18 @@
         <div id="memory-graph-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-3"></div>
       </div>
     </section>
+
+    <!-- Вкладка 5: База промптов -->
+    <div id="view-prompts" class="hidden space-y-4">
+      <div class="card p-4 flex flex-wrap items-center justify-between gap-4">
+        <h2 class="text-base font-bold text-white">База промптов (Chat & Orchestrator)</h2>
+        <button onclick="openPromptModal()"
+          class="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white transition">
+          + Новый промпт
+        </button>
+      </div>
+      <div id="prompts-list" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+    </div>
   </div>
 
   <!-- Модальное окно добавления/редактирования провайдера -->
@@ -239,6 +252,71 @@
           class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white disabled:opacity-50">
           Сохранить и загрузить модели
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модальное окно просмотра/редактирования промпта -->
+  <div id="prompt-modal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-50 p-4">
+    <div class="card w-full max-w-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-center">
+        <h2 id="prompt-modal-title" class="text-lg font-bold text-white">Промпт</h2>
+        <button onclick="closePromptModal()" class="text-slate-400 hover:text-white text-xl">&times;</button>
+      </div>
+
+      <input type="hidden" id="prompt-edit-id" />
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Название промпта</label>
+        <input id="prompt-edit-name" type="text" placeholder="Например: system_orchestrator"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white" />
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Роль</label>
+        <select id="prompt-edit-role"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+          <option value="orchestrator">orchestrator</option>
+          <option value="chat">chat</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Текст промпта</label>
+        <textarea id="prompt-edit-text" rows="8" placeholder="Введите текст промпта..."
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono"></textarea>
+      </div>
+
+      <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+        <input type="checkbox" id="prompt-edit-evolve" checked class="rounded bg-slate-800 border-slate-600" />
+        <span>Разрешить самообучение (Auto-Evolve)</span>
+      </label>
+
+      <div class="space-y-1 bg-slate-900/50 p-3 rounded-lg border border-slate-800">
+        <div class="text-xs text-slate-400 font-medium">Привязанные модели:</div>
+        <div id="prompt-bound-models" class="text-xs text-slate-400"></div>
+        <div class="text-xs text-slate-400 font-medium mt-2">Причина последней эволюции:</div>
+        <div id="prompt-evolve-reason" class="text-xs text-purple-300"></div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+        <div class="flex items-center gap-2">
+          <button id="btn-evolve-prompt" onclick="evolvePromptUI()"
+            class="px-3 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-sm font-medium text-white transition">
+            ⚡ Обучить на ошибках
+          </button>
+          <button id="btn-rollback-prompt" onclick="rollbackPromptUI()"
+            class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-medium text-slate-300 transition">
+            Откатить версию
+          </button>
+        </div>
+        <div class="flex items-center gap-2">
+          <button onclick="closePromptModal()" class="px-4 py-2 rounded-lg bg-slate-800 text-sm text-slate-300">Закрыть</button>
+          <button onclick="savePrompt()"
+            class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white">
+            Сохранить
+          </button>
+        </div>
       </div>
     </div>
   </div>
