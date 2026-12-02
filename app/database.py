@@ -123,6 +123,21 @@ async def init_db() -> None:
                 FOREIGN KEY(source_id) REFERENCES memory_nodes(id) ON DELETE CASCADE,
                 FOREIGN KEY(target_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS orchestrator_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                role_tag TEXT DEFAULT 'orchestrator',
+                system_prompt TEXT NOT NULL,
+                prev_prompt TEXT DEFAULT '',
+                version INTEGER DEFAULT 1,
+                is_active INTEGER DEFAULT 1,
+                auto_evolve INTEGER DEFAULT 1,
+                success_count INTEGER DEFAULT 0,
+                fail_count INTEGER DEFAULT 0,
+                last_evolved_reason TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
@@ -136,11 +151,47 @@ async def init_db() -> None:
             "ALTER TABLE providers ADD COLUMN cooldown_until REAL DEFAULT 0",
             "ALTER TABLE models ADD COLUMN max_input_tokens INTEGER DEFAULT 0",
             "ALTER TABLE models ADD COLUMN is_primary INTEGER DEFAULT 0",
+            "ALTER TABLE models ADD COLUMN prompt_id INTEGER DEFAULT NULL",
         ]:
             try:
                 await db.execute(col_sql)
             except Exception:
                 pass
+
+        try:
+            cursor = await db.execute("SELECT COUNT(*) as c FROM orchestrator_prompts")
+            row = await cursor.fetchone()
+            if not row or row["c"] == 0:
+                await db.executemany(
+                    """
+                    INSERT INTO orchestrator_prompts (name, role_tag, system_prompt)
+                    VALUES (?, ?, ?)
+                    """,
+                    [
+                        (
+                            "Фронт-деск Чат (диспетчер идей)",
+                            "chat",
+                            "Ты — лёгкий ассистент-диспетчер на входе в систему. Если пользователь просто общается, здоровается или задаёт общий вопрос — ответь сам кратко и дружелюбно. Если пользователь ставит задачу (написать/исправить код, разобрать файл, создать план, выполнить действие через инструменты) или сформулировал идею для реализации — НЕ выполняй её сам, а верни СТРОГО одну строку формата: DELEGATE_TO_ORCHESTRATOR: <чёткая и структурированная формулировка задачи без воды>.",
+                        ),
+                        (
+                            "Архитектор кода (1 файл = 1 шаг)",
+                            "orchestrator",
+                            'Ты — Думающий Оркестрант. Твоя цель — разбить задачу под слабую модель-исполнителя на ОДИН атомарный шаг строго по 1 файлу. Верни ТОЛЬКО валидный JSON без markdown-обёрток: {"intent": "NEW_TASK|CONTINUE|ROLLBACK", "skip_memory": false, "task_title": "краткое название", "task_summary": "суть шага", "new_facts": [{"type": "project|file|fact", "title": "...", "content": "..."}], "target_role": "coding|vision|tools|fast", "clean_instruction": "точное ТЗ для исполнителя строго на 1 целевой файл без лишней истории"}.',
+                        ),
+                        (
+                            "Быстрый диспетчер (для слабых моделей 6k TPM)",
+                            "orchestrator",
+                            'Ты — компактный Оркестрант для моделей с жёстким лимитом токенов. Верни ТОЛЬКО JSON: {"intent": "NEW_TASK|CONTINUE|ROLLBACK", "skip_memory": false, "task_title": "...", "task_summary": "...", "new_facts": [], "target_role": "fast|coding|tools", "clean_instruction": "максимально сжатое ТЗ в 2-3 предложения"}.',
+                        ),
+                        (
+                            "Аналитик документов и RAG",
+                            "orchestrator",
+                            'Ты — Оркестрант анализа документов. Извлеки ключевые сущности в граф памяти и сформируй запрос на анализ. Верни ТОЛЬКО JSON: {"intent": "NEW_TASK|CONTINUE|ROLLBACK", "skip_memory": false, "task_title": "...", "task_summary": "...", "new_facts": [{"type": "project|file|fact", "title": "...", "content": "..."}], "target_role": "fast|tools", "clean_instruction": "..."}.',
+                        ),
+                    ],
+                )
+        except Exception:
+            pass
 
         try:
             await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(node_id UNINDEXED, title, content, tokenize='unicode61')")
