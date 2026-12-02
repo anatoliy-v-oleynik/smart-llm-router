@@ -14,8 +14,9 @@ from app.classifier import classify_request
 from app.config import ROUTER_API_KEY
 from app.database import clear_archived_models, get_db, init_db
 from app.memory_graph import complete_active_tasks, get_full_graph
-from app.orchestrator import plan_and_update_memory, tpm_tracker
+from app.orchestrator import evolve_prompt, plan_and_update_memory, tpm_tracker
 from app.router_engine import (
+    _do_upstream_request,
     compute_score,
     decay_penalties_loop,
     handle_audio_speech,
@@ -95,6 +96,23 @@ class ModelPatch(BaseModel):
     archive_reason: Optional[str] = None
     max_input_tokens: Optional[int] = None
     is_primary: Optional[int] = None
+    prompt_id: Optional[int] = None
+
+
+class PromptCreate(BaseModel):
+    name: str
+    role_tag: str = "orchestrator"
+    system_prompt: str
+    is_active: int = 1
+    auto_evolve: int = 1
+
+
+class PromptUpdate(BaseModel):
+    name: Optional[str] = None
+    role_tag: Optional[str] = None
+    system_prompt: Optional[str] = None
+    is_active: Optional[int] = None
+    auto_evolve: Optional[int] = None
 
 
 class ManualModelCreate(BaseModel):
@@ -148,7 +166,8 @@ async def index():
 @app.get("/v1/models", dependencies=[Depends(verify_router_key)])
 async def list_virtual_models():
     virtual = [
-        {"id": "auto", "object": "model", "owned_by": "smart-router"},
+        {"id": "chat", "object": "model", "owned_by": "smart-router"},
+        {"id": "orchestrator", "object": "model", "owned_by": "smart-router"},
         {"id": "coding", "object": "model", "owned_by": "smart-router"},
         {"id": "vision", "object": "model", "owned_by": "smart-router"},
         {"id": "tools", "object": "model", "owned_by": "smart-router"},
@@ -331,7 +350,7 @@ async def get_full_state():
             JOIN providers p ON p.id = m.provider_id
             """
         )
-        dummy_req = classify_request({"model": "auto", "messages": []})
+        dummy_req = classify_request({"model": "chat", "messages": []})
         models = []
         for row in await m_cur.fetchall():
             d = dict(row)
@@ -351,7 +370,10 @@ async def get_full_state():
         l_cur = await db.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT 40")
         logs = [dict(r) for r in await l_cur.fetchall()]
 
-        return {"providers": providers, "models": models, "logs": logs}
+        pr_cur = await db.execute("SELECT * FROM orchestrator_prompts ORDER BY role_tag ASC, id ASC")
+        prompts = [dict(r) for r in await pr_cur.fetchall()]
+
+        return {"providers": providers, "models": models, "logs": logs, "prompts": prompts}
     finally:
         await db.close()
 
@@ -526,3 +548,144 @@ async def api_probe_all():
         results.append({"id": mid, **res})
 
     return {"ok": True, "tested": len(results), "results": results}
+
+
+# --- Управление промптами оркестратора ---
+
+
+@app.get("/api/prompts")
+async def api_get_prompts():
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            """
+            SELECT p.*, (SELECT COUNT(*) FROM models m WHERE m.prompt_id = p.id) as models_count
+            FROM orchestrator_prompts p
+            ORDER BY p.role_tag ASC, p.id ASC
+            """
+        )
+        return [dict(r) for r in await cur.fetchall()]
+    finally:
+        await db.close()
+
+
+@app.post("/api/prompts")
+async def api_create_prompt(item: PromptCreate):
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            """
+            INSERT INTO orchestrator_prompts (name, role_tag, system_prompt, is_active, auto_evolve)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                item.name.strip(),
+                item.role_tag.strip(),
+                item.system_prompt,
+                int(item.is_active),
+                int(item.auto_evolve),
+            ),
+        )
+        await db.commit()
+        prompt_id = cur.lastrowid
+    finally:
+        await db.close()
+    return {"ok": True, "prompt_id": prompt_id}
+
+
+@app.patch("/api/prompts/{prompt_id}")
+async def api_patch_prompt(prompt_id: int, patch: PromptUpdate):
+    updates = {k: v for k, v in patch.model_dump().items() if v is not None}
+    if not updates:
+        return {"ok": True}
+
+    db = await get_db()
+    try:
+        cur = await db.execute("SELECT * FROM orchestrator_prompts WHERE id = ?", (prompt_id,))
+        row = await cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Промпт не найден")
+        current_row = dict(row)
+
+        if "system_prompt" in updates and updates["system_prompt"] != current_row.get("system_prompt"):
+            updates["prev_prompt"] = current_row.get("system_prompt", "")
+            updates["version"] = current_row.get("version", 1) + 1
+
+        set_clauses = []
+        values = []
+        for k, v in updates.items():
+            set_clauses.append(f"{k} = ?")
+            values.append(v)
+        
+        set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+        values.append(prompt_id)
+
+        sql = f"UPDATE orchestrator_prompts SET {', '.join(set_clauses)} WHERE id = ?"
+        await db.execute(sql, values)
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.delete("/api/prompts/{prompt_id}")
+async def api_delete_prompt(prompt_id: int):
+    db = await get_db()
+    try:
+        await db.execute("UPDATE models SET prompt_id = NULL WHERE prompt_id = ?", (prompt_id,))
+        await db.execute("DELETE FROM orchestrator_prompts WHERE id = ?", (prompt_id,))
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True}
+
+
+@app.post("/api/prompts/{prompt_id}/rollback")
+async def api_rollback_prompt(prompt_id: int):
+    db = await get_db()
+    try:
+        cur = await db.execute("SELECT * FROM orchestrator_prompts WHERE id = ?", (prompt_id,))
+        row = await cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Промпт не найден")
+        r = dict(row)
+        prev = r.get("prev_prompt", "")
+        if not prev:
+            raise HTTPException(status_code=400, detail="Нет предыдущей версии для отката (prev_prompt пуст)")
+
+        current_sys = r.get("system_prompt", "")
+        new_version = r.get("version", 1) + 1
+
+        await db.execute(
+            """
+            UPDATE orchestrator_prompts
+            SET system_prompt = ?,
+                prev_prompt = ?,
+                version = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (prev, current_sys, new_version, prompt_id)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    return {"ok": True, "version": new_version}
+
+
+@app.post("/api/prompts/{prompt_id}/evolve")
+async def api_evolve_prompt_endpoint(prompt_id: int):
+    async def call_fn(candidate, msgs):
+        return await _do_upstream_request(
+            candidate,
+            {
+                "model": candidate["model_id"],
+                "messages": msgs,
+                "stream": False,
+                "max_tokens": 1024,
+            },
+            False,
+            "orchestrator",
+            time.perf_counter(),
+        )
+    return await evolve_prompt(prompt_id, call_fn, "Ручной запуск эволюции из UI")
